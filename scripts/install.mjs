@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { patchObsidianPrism, unpatchObsidianPrism, DEFAULT_PRISM_DIR } from './patch-obsidian-prism.mjs';
+import { patchWallpaperMachine, unpatchWallpaperMachine } from './patch-wallpaper-machine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -115,7 +116,8 @@ function reloadPrismDaemon(prismDir, dryRun) {
   if (process.platform === 'win32') {
     return { reloaded: false, reason: 'Windows: restart Antigravity or toggle Obsidian Prism in Plugins Manager to reload' };
   }
-  const expectedCwd = path.join(path.resolve(prismDir), 'sidecars', 'daemon');
+  const absPrism = path.resolve(prismDir);
+  const expectedCwd = path.join(absPrism, 'sidecars', 'daemon');
   let pids = [];
   try {
     const out = execFileSync('pgrep', ['-f', 'main\\.mjs'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -130,10 +132,11 @@ function reloadPrismDaemon(prismDir, dryRun) {
       const lsofOut = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
       const cwdLine = lsofOut.split(/\r?\n/).find((l) => l.startsWith('n'));
       const procCwd = cwdLine ? cwdLine.slice(1).trim() : '';
-      if (procCwd === expectedCwd) {
-        matched.push(pid);
-        if (!dryRun) process.kill(pid, 'SIGTERM');
-      }
+      if (procCwd !== absPrism && procCwd !== expectedCwd) continue;
+      const cmdLine = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (!cmdLine.includes('obsidian-prism')) continue;
+      matched.push(pid);
+      if (!dryRun) process.kill(pid, 'SIGTERM');
     } catch {}
   }
   return { reloaded: matched.length > 0, pids: matched };
@@ -143,8 +146,10 @@ function parseCli(argv) {
   const opts = {
     dryRun: false,
     skipPrism: false,
+    skipWallpaper: false,
     skipOpencode: false,
     uninstallPrism: false,
+    uninstallWallpaper: false,
     reloadPrism: false,
     prismDir: DEFAULT_PRISM_DIR,
   };
@@ -152,8 +157,10 @@ function parseCli(argv) {
     const a = argv[i];
     if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--skip-prism') opts.skipPrism = true;
+    else if (a === '--skip-wallpaper') opts.skipWallpaper = true;
     else if (a === '--skip-opencode') opts.skipOpencode = true;
     else if (a === '--uninstall-prism') opts.uninstallPrism = true;
+    else if (a === '--uninstall-wallpaper') opts.uninstallWallpaper = true;
     else if (a === '--reload-prism') opts.reloadPrism = true;
     else if (a === '--prism-dir') opts.prismDir = argv[++i] || opts.prismDir;
   }
@@ -167,7 +174,15 @@ if (isMain) {
   const report = { dryRun: opts.dryRun, steps: {} };
 
   if (opts.uninstallPrism) {
+    report.steps.unpatchWallpaper = unpatchWallpaperMachine({ prismDir: opts.prismDir, dryRun: opts.dryRun });
     report.steps.unpatchPrism = unpatchObsidianPrism({ prismDir: opts.prismDir, dryRun: opts.dryRun });
+    if (opts.reloadPrism) report.steps.reloadPrism = reloadPrismDaemon(opts.prismDir, opts.dryRun);
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.exit(0);
+  }
+
+  if (opts.uninstallWallpaper) {
+    report.steps.unpatchWallpaper = unpatchWallpaperMachine({ prismDir: opts.prismDir, dryRun: opts.dryRun });
     if (opts.reloadPrism) report.steps.reloadPrism = reloadPrismDaemon(opts.prismDir, opts.dryRun);
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     process.exit(0);
@@ -186,6 +201,16 @@ if (isMain) {
           stdio: 'pipe',
         });
         report.steps.prismRpcTests = 'PASS';
+      }
+      if (!opts.skipWallpaper) {
+        report.steps.wallpaperMachine = patchWallpaperMachine({ prismDir: opts.prismDir, dryRun: opts.dryRun });
+        if (!opts.dryRun) {
+          execFileSync(process.execPath, ['--test', 'vendor/wallpaper/wallpaper-machine-scheme2.test.mjs'], {
+            cwd: opts.prismDir,
+            stdio: 'pipe',
+          });
+          report.steps.wallpaperScheme2Tests = 'PASS';
+        }
       }
       if (opts.reloadPrism) {
         report.steps.reloadPrism = reloadPrismDaemon(opts.prismDir, opts.dryRun);

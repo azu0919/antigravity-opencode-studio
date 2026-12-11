@@ -113,6 +113,30 @@ export function runDoctor() {
     fix: !prismInstalled ? 'Install obsidian-prism plugin, then run `node scripts/install.mjs --reload-prism`' : 'Run `node scripts/install.mjs --reload-prism`',
   });
 
+  const wmAddonInstalled = fs.existsSync(path.join(prismDir, 'vendor', 'wallpaper', 'wallpaper-machine-follow.mjs'));
+  const wmLibDir = path.join(home, 'Library', 'Application Support', 'WallpaperMachine', 'Library');
+  const wmLibExists = process.platform === 'darwin' ? fs.existsSync(wmLibDir) : false;
+  const wmDetails = [
+    !prismInstalled
+      ? 'obsidian-prism not installed'
+      : (wmAddonInstalled ? 'WallpaperMachine Scheme 2 patched' : 'not patched yet'),
+  ];
+  if (process.platform === 'darwin') {
+    wmDetails.push(wmLibExists
+      ? '~/Library/Application Support/WallpaperMachine/Library detected'
+      : '~/Library/Application Support/WallpaperMachine/Library not found');
+  }
+  checks.push({
+    id: 'wallpaper-machine-addon',
+    status: prismInstalled && wmAddonInstalled ? 'ok' : 'warn',
+    detail: wmDetails.join('; '),
+    fix: !prismInstalled
+      ? 'Install obsidian-prism plugin, then run `node scripts/install.mjs --reload-prism`'
+      : (wmAddonInstalled
+        ? 'Optional on macOS: install WallpaperMachine to auto-sync ~/Library/Application Support/WallpaperMachine/Library'
+        : 'Run `node scripts/install.mjs --reload-prism` or `npm run patch-wallpaper`'),
+  });
+
   const failed = checks.filter((c) => c.status === 'fail').length;
   const warned = checks.filter((c) => c.status === 'warn').length;
   return { ok: failed === 0, failed, warned, checks };

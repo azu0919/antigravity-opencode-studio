@@ -30,24 +30,31 @@ AI 会自动读取 [`AI_INSTALL.md`](./AI_INSTALL.md)，检查缺项、运行幂
      - **`模型与额度`**：实时切换 `Gemini 4 Neon / Hydrogen / Carbon / 3.5 Flash-Lite` 与 4 档推理强度（`低 / 中 / 高 / 极高`），查看今日与近 30 天本机实耗。
    - **每个会话完全独立**：按 Antigravity 会话 ID（`sessions/<cid>/` + `[cid:...]` 任务标记）隔离开关、模型、双机状态与任务列表，多窗口并行互不串台。
    - **桌宠屋顶地形避让**：自动将双机器人、微胶囊与任务条的右边界同步给 Obsidian Prism 原生 `leftReserveWidth`，所有像素宠与小螃蟹自动让位，不再钻到控件后面被遮挡。
-4. **干净无侵入、支持一键回滚**
-   - 本仓库**不包含**任何第三方 `obsidian-prism` 本体源码，仅包含我们自研的 4 个 Ch27 文件和幂等补丁脚本。
-   - 补丁前自动备份原文件到 `<obsidian-prism>/.opencode-studio-backup/`，随时可 `npm run uninstall-prism` 字节级完整还原。
+4. **WallpaperMachine 本地壁纸引擎接入 + 沙箱动态网页壁纸（方案 2）**
+   - **自动发现本地壁纸库**：macOS 自动发现 `~/Library/Application Support/WallpaperMachine/Library`（兼容标准 Steam Workshop `431960` 目录结构）。
+   - **只读无网回环沙箱**：以 `sandbox="allow-scripts"`（无 `allow-same-origin`）、零外网 CSP、单 fd 路径监牢、自动静音、自动注入 `wallpaperPropertyListener` 默认参数与失焦/隐藏挂起安全渲染 `web` 动态壁纸。
+   - **跟随桌面自动切换**：轮询 `WallpaperMachine/status.json` 自动同步当前桌面壁纸（`video` / `web` 原生动态渲染，`scene` 无 DLC 时自动封面兜底）。
+   - **Prism Dock 原生画廊集成**：解锁 `Web` 筛选胶囊与一键「同步壁纸库 / 跟随桌面」控件。
+5. **干净无侵入、支持一键回滚**
+   - 本仓库**不包含**任何第三方 `obsidian-prism` 本体源码，仅包含我们自研的 Ch27（4 个文件）与 WallpaperMachine 方案 2（2 个文件）及对应幂等补丁脚本。
+   - 补丁前分别自动备份原文件到 `<obsidian-prism>/.opencode-studio-backup/` 与 `.wallpaper-machine-backup/`，随时可 `npm run uninstall-wallpaper` 单独卸载壁纸补丁，或 `node scripts/install.mjs --uninstall-prism --reload-prism` 逆序字节级完整还原。
 
 ---
 
 ## 目录结构
 
 ```text
-├── AI_INSTALL.md                        # 专为 AI 编写的确定性安装与验收 SOP
-├── plugins/opencode-master/             # Antigravity 总控插件（规则、/delegate 技能、会话态与并发调度器）
-├── opencode-config/AGENTS.md            # OpenCode 全局提速规则（内联 agy-fast 精确签名）
-├── obsidian-prism-addon/                # 自研 Ch27 双机实时任务扩展（仅含 4 个独立文件）
+├── AI_INSTALL.md                         # 专为 AI 编写的确定性安装与验收 SOP
+├── plugins/opencode-master/              # Antigravity 总控插件（规则、/delegate 技能、会话态与并发调度器）
+├── opencode-config/AGENTS.md             # OpenCode 全局提速规则（内联 agy-fast 精确签名）
+├── obsidian-prism-addon/                 # 自研 Obsidian Prism 扩展（4 个 Ch27 文件 + 2 个 WallpaperMachine 方案 2 文件）
 └── scripts/
-    ├── doctor.mjs                       # 环境体检（支持 --json 供 AI 解析）
-    ├── install.mjs                      # 一键幂等安装器（支持 --dry-run / --reload-prism）
-    ├── patch-obsidian-prism.mjs         # 幂等安全补丁器（支持 --uninstall 还原）
-    └── patch-obsidian-prism.test.mjs    # 补丁器与回滚端到端单测
+    ├── doctor.mjs                        # 环境体检（支持 --json 供 AI 解析）
+    ├── install.mjs                       # 一键幂等安装器（支持 --dry-run / --reload-prism / --skip-wallpaper）
+    ├── patch-obsidian-prism.mjs          # Ch27 幂等安全补丁器（支持 --uninstall 还原）
+    ├── patch-obsidian-prism.test.mjs     # Ch27 补丁器与回滚端到端单测
+    ├── patch-wallpaper-machine.mjs       # WallpaperMachine 方案 2 幂等安全补丁器（支持 --uninstall 还原）
+    └── patch-wallpaper-machine.test.mjs  # WallpaperMachine 补丁器与回滚端到端单测
 ```
 
 ---
@@ -80,6 +87,10 @@ npm test
 
 如需卸载 Obsidian Prism 补丁并恢复原文件：
 ```bash
+# 仅卸载 WallpaperMachine 方案 2 壁纸补丁
+npm run uninstall-wallpaper
+
+# 逆序卸载 WallpaperMachine 补丁 + Ch27 补丁并热重载守护进程
 node scripts/install.mjs --uninstall-prism --reload-prism
 ```
 
