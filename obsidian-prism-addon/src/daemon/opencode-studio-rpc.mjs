@@ -1,0 +1,1255 @@
+// Ch27 OpenCode Studio RPC 处理器（状态文件、进程保活校验、月度额度统计与启停原子落盘）
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile as nodeExecFile } from 'node:child_process';
+import { sanitizeSecretText } from '../../sidecars/daemon/redact.mjs';
+import {
+  OPENCODE_STUDIO_MAX_PAYLOAD,
+  OPENCODE_STUDIO_ALLOWED_ACTIONS,
+} from './constants.mjs';
+import { formatJsonArgForEval, serializeJsonForEval } from './fs-atomic.mjs';
+
+export const DEFAULT_STATE_DIR = path.join(os.homedir(), '.gemini', 'cache', 'opencode-master');
+export const DEFAULT_MODEL_ID = 'gemini-4-neon';
+export const DEFAULT_EFFORT = 'xhigh';
+export const DEFAULT_MODEL_SPEC = `google-ai-plan/${DEFAULT_MODEL_ID}#${DEFAULT_EFFORT}`;
+export const ALLOWED_ULTRA_MODELS = Object.freeze([
+  'gemini-4-neon',
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-3.5-flash-lite',
+]);
+const ALLOWED_ULTRA_MODEL_SET = new Set(ALLOWED_ULTRA_MODELS);
+const EFFORT_MODELS = new Set(['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon']);
+export const ALLOWED_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
+const ALLOWED_EFFORT_SET = new Set(ALLOWED_EFFORTS);
+const STATE_MAX_BYTES = 64 * 1024;
+const STALE_NO_PID_MS = 15000;
+const QUOTA_429_WINDOW_MS = 30 * 60 * 1000;
+const PGREP_CACHE_TTL_MS = 2000;
+const QUOTA_IDLE_TTL_MS = 20000;
+const QUOTA_RUNNING_TTL_MS = 5000;
+const TASKS_RUNNING_TTL_MS = 2000;
+const TASKS_IDLE_TTL_MS = 8000;
+const STATE_JOBS_MAX = 20;
+const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+const CID_TAG_RE = /\[cid:([a-zA-Z0-9_-]{6,16})\]/i;
+
+export function sanitizeConversationId(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return CONVERSATION_ID_RE.test(s) ? s : '';
+}
+
+function resolveSessionDir(stateDir, conversationId = '') {
+  const cid = sanitizeConversationId(conversationId);
+  return cid ? path.join(stateDir, 'sessions', cid) : stateDir;
+}
+
+export function extractCidTag(title) {
+  if (typeof title !== 'string' || !title) return '';
+  const m = CID_TAG_RE.exec(title);
+  return m && m[1] ? m[1].toLowerCase() : '';
+}
+
+export function stripCidTag(title) {
+  if (typeof title !== 'string' || !title) return '';
+  return title.replace(/\s*\[cid:[a-zA-Z0-9_-]{6,16}\]\s*/gi, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+const toNonNegInt = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+};
+const sanitizeShortStr = (v, maxLen = 160) =>
+  typeof v === 'string' ? v.replace(/[\0\r\n]+/g, ' ').trim().slice(0, maxLen) : '';
+
+function execFileAsync(file, args, options) {
+  return new Promise((resolve, reject) => {
+    nodeExecFile(file, args, options, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+export function defaultIsPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function resolveOpenCodeBinary({ existsSync = fs.existsSync, homedir = os.homedir } = {}) {
+  const candidates = [
+    path.join(homedir(), '.local', 'bin', 'opencode'),
+    '/opt/homebrew/bin/opencode',
+    '/usr/local/bin/opencode',
+    'opencode',
+  ];
+  for (const bin of candidates) {
+    if (!path.isAbsolute(bin)) return bin;
+    try {
+      if (existsSync(bin)) return bin;
+    } catch {}
+  }
+  return 'opencode';
+}
+
+export function readOpenCodeEnabled(stateDir = DEFAULT_STATE_DIR, conversationId = '') {
+  const cid = sanitizeConversationId(conversationId);
+  const candidates = cid
+    ? [path.join(stateDir, 'sessions', cid, 'enabled'), path.join(stateDir, 'enabled')]
+    : [path.join(stateDir, 'enabled')];
+  for (const filePath of candidates) {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size > 1024) continue;
+      const raw = fs.readFileSync(filePath, 'utf8').trim().toLowerCase();
+      if (raw === 'off' || raw === 'false' || raw === '0') return false;
+      if (raw === 'on' || raw === 'true' || raw === '1') return true;
+    } catch {}
+  }
+  return true;
+}
+
+export function writeOpenCodeEnabled(enabled, stateDir = DEFAULT_STATE_DIR, conversationId = '') {
+  const next = Boolean(enabled);
+  const dir = resolveSessionDir(stateDir, conversationId);
+  fs.mkdirSync(dir, { recursive: true });
+  const targetPath = path.join(dir, 'enabled');
+  const tmpPath = path.join(
+    dir,
+    `.enabled.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, next ? 'on\n' : 'off\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+  return next;
+}
+
+export function normalizeModelSelection(input) {
+  let rawModel = '';
+  let rawEffort = '';
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    const m = /^google-ai-plan\/([a-z0-9.-]+)(?:#([a-z]+))?$/i.exec(trimmed);
+    if (!m) return null;
+    rawModel = m[1].toLowerCase();
+    rawEffort = (m[2] || '').toLowerCase();
+  } else if (isPlainObject(input)) {
+    if (typeof input.spec === 'string' && input.spec.trim()) {
+      return normalizeModelSelection(input.spec);
+    }
+    rawModel = typeof input.modelId === 'string' ? input.modelId.trim().toLowerCase() : '';
+    if (rawModel.startsWith('google-ai-plan/')) rawModel = rawModel.slice('google-ai-plan/'.length);
+    rawEffort = typeof input.effort === 'string' ? input.effort.trim().toLowerCase() : '';
+  } else {
+    return null;
+  }
+
+  if (!ALLOWED_ULTRA_MODEL_SET.has(rawModel)) return null;
+  if (!EFFORT_MODELS.has(rawModel)) {
+    return { modelId: rawModel, effort: '', spec: `google-ai-plan/${rawModel}` };
+  }
+  const effort = rawEffort ? (ALLOWED_EFFORT_SET.has(rawEffort) ? rawEffort : null) : DEFAULT_EFFORT;
+  if (!effort) return null;
+  return { modelId: rawModel, effort, spec: `google-ai-plan/${rawModel}#${effort}` };
+}
+
+export function readOpenCodeModel(stateDir = DEFAULT_STATE_DIR, conversationId = '') {
+  const fallback = { modelId: DEFAULT_MODEL_ID, effort: DEFAULT_EFFORT, spec: DEFAULT_MODEL_SPEC };
+  const cid = sanitizeConversationId(conversationId);
+  const candidates = cid
+    ? [path.join(stateDir, 'sessions', cid, 'model'), path.join(stateDir, 'model')]
+    : [path.join(stateDir, 'model')];
+  for (const filePath of candidates) {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size <= 0 || st.size > 1024) continue;
+      const raw = fs.readFileSync(filePath, 'utf8').trim();
+      const norm = normalizeModelSelection(raw);
+      if (norm) return norm;
+    } catch {}
+  }
+  return fallback;
+}
+
+export function writeOpenCodeModel(input, stateDir = DEFAULT_STATE_DIR, conversationId = '') {
+  const normalized = normalizeModelSelection(input);
+  if (!normalized) return null;
+  const dir = resolveSessionDir(stateDir, conversationId);
+  fs.mkdirSync(dir, { recursive: true });
+  const targetPath = path.join(dir, 'model');
+  const tmpPath = path.join(
+    dir,
+    `.model.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, `${normalized.spec}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+  return normalized;
+}
+
+export function readOpenCodeState(stateDir = DEFAULT_STATE_DIR, conversationId = '') {
+  const dir = resolveSessionDir(stateDir, conversationId);
+  const filePath = path.join(dir, 'state.json');
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0 || st.size > STATE_MAX_BYTES) return null;
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return null;
+    const startedAtNum = Number(parsed.startedAt);
+    const updatedAtNum = Number(parsed.updatedAt);
+    const pidNum = Number(parsed.pid);
+    const jobs = [];
+    if (Array.isArray(parsed.jobs)) {
+      for (const j of parsed.jobs) {
+        if (jobs.length >= STATE_JOBS_MAX) break;
+        if (!isPlainObject(j)) continue;
+        const name = sanitizeShortStr(j.name, 80);
+        const cwd = sanitizeShortStr(j.cwd, 240);
+        const branch = sanitizeShortStr(j.branch, 80);
+        const model = sanitizeShortStr(j.model, 120);
+        const status = sanitizeShortStr(j.status, 32).toLowerCase();
+        if (!name && !cwd && !status) continue;
+        const jobStartedAtNum = Number(j.startedAt);
+        jobs.push({
+          name,
+          cwd,
+          branch,
+          model,
+          status,
+          startedAt: Number.isFinite(jobStartedAtNum) && jobStartedAtNum > 0 ? jobStartedAtNum : null,
+          durationMs: toNonNegInt(j.durationMs),
+        });
+      }
+    }
+    return {
+      conversationId: sanitizeConversationId(parsed.conversationId),
+      status: sanitizeShortStr(parsed.status, 32).toLowerCase(),
+      task: sanitizeShortStr(parsed.task, 240),
+      model: sanitizeShortStr(parsed.model, 120),
+      branch: sanitizeShortStr(parsed.branch, 120),
+      cwd: sanitizeShortStr(parsed.cwd, 240),
+      startedAt: Number.isFinite(startedAtNum) && startedAtNum > 0 ? startedAtNum : null,
+      pid: Number.isSafeInteger(pidNum) && pidNum > 0 ? pidNum : null,
+      lastError: sanitizeShortStr(parsed.lastError, 240),
+      updatedAt: Number.isFinite(updatedAtNum) && updatedAtNum > 0 ? updatedAtNum : null,
+      mtimeMs: Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0,
+      jobs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractTokenBag(bag) {
+  if (!isPlainObject(bag)) {
+    return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
+  }
+  const cacheObj = isPlainObject(bag.cache) ? bag.cache : null;
+  return {
+    input: toNonNegInt(bag.input),
+    output: toNonNegInt(bag.output),
+    reasoning: toNonNegInt(bag.reasoning),
+    cacheRead: toNonNegInt(cacheObj ? cacheObj.read : bag.cacheRead),
+    cacheWrite: toNonNegInt(cacheObj ? cacheObj.write : bag.cacheWrite),
+  };
+}
+
+function isGoogleAiPlanEntry(entry, key = '') {
+  if (typeof key === 'string' && key.toLowerCase().includes('google-ai-plan')) return true;
+  if (!isPlainObject(entry)) return false;
+  if (typeof entry.providerID === 'string' && entry.providerID.toLowerCase() === 'google-ai-plan') return true;
+  if (typeof entry.provider === 'string' && entry.provider.toLowerCase() === 'google-ai-plan') return true;
+  if (isPlainObject(entry.model)) {
+    if (typeof entry.model.providerID === 'string' && entry.model.providerID.toLowerCase() === 'google-ai-plan') return true;
+    if (typeof entry.model.id === 'string' && entry.model.id.toLowerCase().includes('google-ai-plan')) return true;
+  }
+  if (typeof entry.id === 'string' && entry.id.toLowerCase().includes('google-ai-plan')) return true;
+  return false;
+}
+
+export function parseOpenCodeStatsJson(rawInput) {
+  let data = rawInput;
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return null;
+    try {
+      data = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!isPlainObject(data)) return null;
+
+  let input = 0;
+  let output = 0;
+  let reasoning = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let matchedModels = 0;
+
+  const addBag = (bag) => {
+    const t = extractTokenBag(bag);
+    input += t.input;
+    output += t.output;
+    reasoning += t.reasoning;
+    cacheRead += t.cacheRead;
+    cacheWrite += t.cacheWrite;
+  };
+
+  if (Array.isArray(data.models)) {
+    for (const item of data.models) {
+      if (isGoogleAiPlanEntry(item)) {
+        matchedModels += 1;
+        addBag(item.tokens || item);
+      }
+    }
+  } else if (isPlainObject(data.models)) {
+    for (const [key, item] of Object.entries(data.models)) {
+      if (isGoogleAiPlanEntry(item, key)) {
+        matchedModels += 1;
+        addBag(isPlainObject(item) ? (item.tokens || item) : null);
+      }
+    }
+  }
+
+  if (matchedModels === 0 && isPlainObject(data.tokens)) {
+    addBag(data.tokens);
+  }
+
+  const totalTokens = input + output + reasoning + cacheRead + cacheWrite;
+  const cacheHitPct = Math.round((cacheRead / Math.max(1, input + cacheRead)) * 100);
+  return {
+    ok: true,
+    totalTokens,
+    input,
+    output,
+    reasoning,
+    cacheRead,
+    cacheWrite,
+    cacheHitPct,
+    sessions: toNonNegInt(data.sessions),
+    prompts: toNonNegInt(data.prompts),
+    steps: toNonNegInt(data.steps),
+  };
+}
+
+function findJsonStringField(raw, fieldName) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const re = new RegExp(`"${fieldName}"\\s*:\\s*"`, 'g');
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    let bs = 0;
+    for (let k = m.index - 1; k >= 0 && raw[k] === '\\'; k -= 1) bs += 1;
+    if (bs % 2 === 1) continue;
+    let i = m.index + m[0].length;
+    let out = '';
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (ch === '"') break;
+      if (ch === '\\') {
+        if (i + 1 >= raw.length) break;
+        const nxt = raw[i + 1];
+        if (nxt === '"' || nxt === '\\' || nxt === '/') { out += nxt; i += 2; }
+        else if (nxt === 'n') { out += '\n'; i += 2; }
+        else if (nxt === 'r') { out += '\r'; i += 2; }
+        else if (nxt === 't') { out += '\t'; i += 2; }
+        else if (nxt === 'b' || nxt === 'f') { i += 2; }
+        else if (nxt === 'u' && i + 5 < raw.length) {
+          const code = Number.parseInt(raw.slice(i + 2, i + 6), 16);
+          if (Number.isFinite(code)) out += String.fromCharCode(code);
+          i += 6;
+        } else {
+          out += nxt;
+          i += 2;
+        }
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return { index: m.index, value: out };
+  }
+  return null;
+}
+
+function cleanActivityDetail(text, maxLen = 200, keepNewlines = false) {
+  if (typeof text !== 'string' || !text) return '';
+  const redacted = sanitizeSecretText(text);
+  if (keepNewlines) {
+    const normalized = redacted.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, ' ');
+    const lines = normalized.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 3);
+    return lines.join('\n').slice(0, maxLen).trim();
+  }
+  return redacted.replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function extractCodeTarget(code) {
+  if (typeof code !== 'string' || !code.trim()) return '';
+  const targetMatch =
+    /(?:lineRanges|paths)\s*:\s*\[\s*(['"`])((?:\\.|(?!\1)[^\r\n]){1,100})\1/.exec(code) ||
+    /(?:filePath|path|command|pattern|query)\s*:\s*(['"`])((?:\\.|(?!\1)[^\r\n]){1,100})\1/.exec(code);
+  if (targetMatch && targetMatch[2]) return targetMatch[2].replace(/\\(["'`])/g, '$1').replace(/\\+$/, '').trim();
+  const lines = code.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => !l.startsWith('//') && !/^const\s+cwd\s*=/.test(l)) || lines[0] || '';
+}
+
+export function parseLatestPartActivity(rawPart) {
+  const fallback = { phase: '启动中', phaseKind: 'starting', detail: '' };
+  if (typeof rawPart !== 'string' || !rawPart.trim()) return fallback;
+  const sepIdx = rawPart.indexOf('::');
+  if (sepIdx <= 0) return fallback;
+  const partType = rawPart.slice(0, sepIdx).trim().toLowerCase();
+  const rawJson = rawPart.slice(sepIdx + 2).trim();
+
+  let parsed = null;
+  if (rawJson.startsWith('{')) {
+    try {
+      const obj = JSON.parse(rawJson);
+      if (isPlainObject(obj)) parsed = obj;
+    } catch {}
+  }
+
+  if (partType === 'reasoning') {
+    const rawText = typeof parsed?.text === 'string'
+      ? parsed.text
+      : (findJsonStringField(rawJson, 'text')?.value || '');
+    const lines = rawText.replace(/\r\n?/g, '\n').split('\n');
+    let firstLine = '';
+    for (const line of lines) {
+      const cleaned = line.replace(/\*\*/g, '').trim();
+      if (cleaned) {
+        firstLine = cleaned;
+        break;
+      }
+    }
+    return {
+      phase: '深度思考中',
+      phaseKind: 'thinking',
+      detail: cleanActivityDetail(firstLine, 140, false),
+    };
+  }
+
+  if (partType === 'tool') {
+    let toolName = '';
+    let code = '';
+    let command = '';
+    let filePath = '';
+    let pattern = '';
+    let description = '';
+
+    if (parsed) {
+      toolName = String(parsed.name || parsed.tool || '').trim().toLowerCase();
+      const inp =
+        (isPlainObject(parsed.state?.input) && parsed.state.input) ||
+        (isPlainObject(parsed.input) && parsed.input) ||
+        (isPlainObject(parsed.args) && parsed.args) ||
+        parsed;
+      code = typeof inp.code === 'string' ? inp.code : (typeof parsed.code === 'string' ? parsed.code : '');
+      command = typeof inp.command === 'string' ? inp.command : (typeof parsed.command === 'string' ? parsed.command : '');
+      filePath = typeof inp.filePath === 'string'
+        ? inp.filePath
+        : (typeof inp.path === 'string'
+          ? inp.path
+          : (typeof parsed.filePath === 'string' ? parsed.filePath : (typeof parsed.path === 'string' ? parsed.path : '')));
+      pattern = typeof inp.pattern === 'string' ? inp.pattern : (typeof inp.query === 'string' ? inp.query : '');
+      description = typeof inp.description === 'string' ? inp.description : '';
+    } else {
+      const mName = findJsonStringField(rawJson, 'name');
+      const mTool = findJsonStringField(rawJson, 'tool');
+      if (mName && mTool) {
+        toolName = (mName.index <= mTool.index ? mName.value : mTool.value).trim().toLowerCase();
+      } else {
+        toolName = String((mName || mTool)?.value || '').trim().toLowerCase();
+      }
+      code = findJsonStringField(rawJson, 'code')?.value || '';
+      command = findJsonStringField(rawJson, 'command')?.value || '';
+      filePath = findJsonStringField(rawJson, 'filePath')?.value || findJsonStringField(rawJson, 'path')?.value || '';
+      pattern = findJsonStringField(rawJson, 'pattern')?.value || findJsonStringField(rawJson, 'query')?.value || '';
+      description = findJsonStringField(rawJson, 'description')?.value || '';
+    }
+
+    let phase = '执行工具';
+    let phaseKind = 'tool';
+    if (code.includes('apply_edits') || toolName === 'apply_edits') {
+      phase = '批量改代码';
+      phaseKind = 'edit';
+    } else if (code.includes('batch_search') || toolName === 'batch_search') {
+      phase = '批量搜代码';
+      phaseKind = 'read';
+    } else if (code.includes('quick_outline') || code.includes('read_slices') || toolName === 'quick_outline' || toolName === 'read_slices') {
+      phase = '读代码结构';
+      phaseKind = 'read';
+    } else if (code.includes('run_checks') || code.includes('node --test') || toolName === 'run_checks') {
+      phase = '跑校验测试';
+      phaseKind = 'test';
+    } else if (toolName === 'edit' || toolName === 'write') {
+      phase = '修改文件';
+      phaseKind = 'edit';
+    } else if (toolName === 'read' || toolName === 'grep' || toolName === 'glob') {
+      phase = '查阅代码';
+      phaseKind = 'read';
+    } else if (toolName === 'bash') {
+      phase = '执行命令';
+      phaseKind = 'test';
+    }
+
+    const rawDetail = filePath || command || extractCodeTarget(code) || pattern || description || toolName;
+    return {
+      phase,
+      phaseKind,
+      detail: cleanActivityDetail(rawDetail, 120, false),
+    };
+  }
+
+  if (partType === 'text') {
+    const rawText = typeof parsed?.text === 'string'
+      ? parsed.text
+      : (findJsonStringField(rawJson, 'text')?.value || '');
+    return {
+      phase: '输出总结',
+      phaseKind: 'text',
+      detail: cleanActivityDetail(rawText, 200, true),
+    };
+  }
+
+  return fallback;
+}
+
+function normalizeDirKey(dir) {
+  const s = sanitizeShortStr(dir, 240);
+  if (!s) return '';
+  return s === '/' ? '/' : s.replace(/\/+$/, '');
+}
+
+function formatTaskModel(rawModel) {
+  if (!rawModel) return '';
+  let obj = null;
+  if (isPlainObject(rawModel)) {
+    obj = rawModel;
+  } else if (typeof rawModel === 'string') {
+    const trimmed = rawModel.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (isPlainObject(parsed)) obj = parsed;
+      } catch {}
+    }
+    if (!obj) {
+      const short = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+      return sanitizeShortStr(short, 120);
+    }
+  }
+  if (!obj) return '';
+  const rawId = sanitizeShortStr(obj.modelID || obj.modelId || obj.id || obj.model || '', 100);
+  const shortId = rawId.includes('/') ? rawId.slice(rawId.lastIndexOf('/') + 1) : rawId;
+  const variant = sanitizeShortStr(obj.variant || obj.effort || '', 24);
+  if (!shortId) return '';
+  return variant ? `${shortId}#${variant}` : shortId;
+}
+
+export function mergeOpenCodeTasks({
+  state = null,
+  stateValid = false,
+  dbSessions = [],
+  now = Date.now(),
+  activeWindowMs = 45 * 1000,
+  conversationId = '',
+} = {}) {
+  const nowMs = typeof now === 'function' ? Number(now()) : (Number.isFinite(Number(now)) ? Number(now) : Date.now());
+  const winMs = Number.isFinite(Number(activeWindowMs)) && Number(activeWindowMs) > 0 ? Number(activeWindowMs) : 45 * 1000;
+  const safeCid = sanitizeConversationId(conversationId);
+  const cidLower = safeCid.toLowerCase();
+  const cidPrefix = cidLower.slice(0, 8);
+
+  const stateDirWindows = [];
+  if (safeCid && state) {
+    if (Array.isArray(state.jobs)) {
+      for (const j of state.jobs) {
+        const key = normalizeDirKey(j?.cwd);
+        if (!key) continue;
+        const stTs = Number(j.startedAt) || Number(state.startedAt) || Number(state.updatedAt) || 0;
+        const endTs = stateValid ? nowMs + 60_000 : ((Number(state.updatedAt) || stTs) + 60_000);
+        stateDirWindows.push({ key, start: Math.max(0, stTs - 15_000), end: endTs });
+      }
+    }
+    const singleKey = normalizeDirKey(state.cwd);
+    if (singleKey && (stateValid || state.startedAt || state.updatedAt)) {
+      const stTs = Number(state.startedAt) || Number(state.updatedAt) || 0;
+      const endTs = stateValid ? nowMs + 60_000 : ((Number(state.updatedAt) || stTs) + 60_000);
+      stateDirWindows.push({ key: singleKey, start: Math.max(0, stTs - 15_000), end: endTs });
+    }
+  }
+
+  const active = [];
+  const queued = [];
+  const recentCandidates = [];
+
+  if (Array.isArray(dbSessions)) {
+    for (const row of dbSessions) {
+      if (!isPlainObject(row)) continue;
+      const directory = sanitizeShortStr(row.directory, 240);
+      const dirKey = normalizeDirKey(directory);
+      const repo = dirKey ? path.basename(dirKey) : '';
+      const rawTitleWithTag = sanitizeShortStr(row.title, 180);
+      const rowCidTag = extractCidTag(rawTitleWithTag);
+      const rawTitle = stripCidTag(rawTitleWithTag);
+      const timeCreated = toNonNegInt(row.time_created);
+      const timeUpdated = toNonNegInt(row.time_updated);
+      const timeBusy = toNonNegInt(row.time_busy);
+      const timeIdle = toNonNegInt(row.time_idle);
+
+      if (safeCid) {
+        const tagMatches = Boolean(rowCidTag && (rowCidTag === cidPrefix || cidLower.startsWith(rowCidTag)));
+        let stateMatches = false;
+        if (!rowCidTag && dirKey && stateDirWindows.length > 0) {
+          const rowTs = Math.max(timeUpdated, timeBusy, timeCreated);
+          stateMatches = stateDirWindows.some((w) => w.key === dirKey && rowTs >= w.start && (timeCreated <= w.end || !timeCreated));
+        }
+        if (!tagMatches && !stateMatches) continue;
+      }
+
+      const model = formatTaskModel(row.model);
+      const totalTokens =
+        toNonNegInt(row.tokens_input) +
+        toNonNegInt(row.tokens_output) +
+        toNonNegInt(row.tokens_reasoning) +
+        toNonNegInt(row.tokens_cache_read);
+      const idleOutcome = sanitizeShortStr(row.idle_outcome, 32).toLowerCase();
+      const activity = parseLatestPartActivity(row.latest_part);
+      const rowId = sanitizeShortStr(row.id, 120) || `db:${dirKey || active.length + recentCandidates.length}`;
+
+      const isActive =
+        timeBusy > 0 &&
+        (!timeIdle || timeIdle < timeBusy) &&
+        nowMs - Math.max(timeUpdated, timeBusy) <= winMs;
+
+      if (isActive) {
+        const startedAt = timeBusy || timeCreated || nowMs;
+        const genericTitle = !rawTitle || /^new session\b/i.test(rawTitle) || rawTitle === repo;
+        active.push({
+          id: rowId,
+          status: 'running',
+          title: rawTitle || repo || 'OpenCode 任务',
+          repo,
+          directory,
+          branch: '',
+          model,
+          startedAt,
+          durationMs: Math.max(0, nowMs - startedAt),
+          phase: activity.phase,
+          phaseKind: activity.phaseKind,
+          detail: activity.detail,
+          totalTokens,
+          source: 'db',
+          _dirKey: dirKey,
+          _genericTitle: genericTitle,
+        });
+      } else {
+        const status = idleOutcome && idleOutcome !== 'succeeded' && idleOutcome !== 'completed' ? 'failed' : 'done';
+        const endTs = timeIdle || timeUpdated || 0;
+        const startTs = timeBusy || timeCreated || 0;
+        recentCandidates.push({
+          id: rowId,
+          status,
+          title: rawTitle || repo || 'OpenCode 任务',
+          repo,
+          directory,
+          model,
+          durationMs: Math.max(0, endTs - startTs),
+          updatedAt: timeIdle || timeUpdated || timeCreated || 0,
+          phase: activity.phase,
+          phaseKind: activity.phaseKind,
+          detail: activity.detail,
+          totalTokens,
+          _sortUpdatedAt: timeUpdated || timeIdle || timeCreated || 0,
+        });
+      }
+    }
+  }
+
+  if (stateValid && Array.isArray(state?.jobs)) {
+    for (const job of state.jobs) {
+      if (!isPlainObject(job)) continue;
+      const status = sanitizeShortStr(job.status, 32).toLowerCase();
+      const jobDir = sanitizeShortStr(job.cwd, 240);
+      const jobDirKey = normalizeDirKey(jobDir);
+      const jobRepo = jobDirKey ? path.basename(jobDirKey) : '';
+      const jobName = sanitizeShortStr(job.name, 80);
+      const jobBranch = sanitizeShortStr(job.branch, 80);
+      const jobModel = formatTaskModel(job.model);
+      const jobStartedAt = Number.isFinite(Number(job.startedAt)) && Number(job.startedAt) > 0 ? Number(job.startedAt) : null;
+
+      if (status === 'running') {
+        const match = jobDirKey ? active.find((item) => item.source === 'db' && item._dirKey === jobDirKey) : null;
+        if (match) {
+          if (jobName && match._genericTitle) {
+            match.title = jobName;
+            match._genericTitle = false;
+          }
+          if (jobBranch && !match.branch) match.branch = jobBranch;
+          if (jobModel && !match.model) match.model = jobModel;
+          if (jobStartedAt && (!match.startedAt || jobStartedAt < match.startedAt)) {
+            match.startedAt = jobStartedAt;
+            match.durationMs = Math.max(0, nowMs - jobStartedAt);
+          }
+        } else {
+          const startedAt = jobStartedAt || nowMs;
+          active.push({
+            id: `job:running:${jobName || jobDirKey || active.length}`,
+            status: 'running',
+            title: jobName || jobRepo || 'OpenCode 任务',
+            repo: jobRepo,
+            directory: jobDir,
+            branch: jobBranch,
+            model: jobModel,
+            startedAt,
+            durationMs: jobStartedAt ? Math.max(0, nowMs - jobStartedAt) : toNonNegInt(job.durationMs),
+            phase: '执行中',
+            phaseKind: 'tool',
+            detail: '',
+            totalTokens: 0,
+            source: 'state',
+            _dirKey: jobDirKey,
+            _genericTitle: false,
+          });
+        }
+      } else if (status === 'queued') {
+        queued.push({
+          id: `job:queued:${jobName || jobDirKey || queued.length}`,
+          status: 'queued',
+          title: jobName || jobRepo || '排队任务',
+          repo: jobRepo,
+          directory: jobDir,
+          branch: jobBranch,
+          model: jobModel,
+          startedAt: jobStartedAt,
+          durationMs: toNonNegInt(job.durationMs),
+          phase: '排队中',
+          phaseKind: 'queued',
+          detail: '',
+          totalTokens: 0,
+          source: 'state',
+        });
+      }
+    }
+  }
+
+  if (stateValid && state?.task && active.length === 0) {
+    const startedAt = Number.isFinite(Number(state.startedAt)) && Number(state.startedAt) > 0 ? Number(state.startedAt) : nowMs;
+    active.push({
+      id: 'state:primary',
+      status: 'running',
+      title: sanitizeShortStr(state.task, 160),
+      repo: '',
+      directory: '',
+      branch: sanitizeShortStr(state.branch, 120),
+      model: formatTaskModel(state.model),
+      startedAt,
+      durationMs: Math.max(0, nowMs - startedAt),
+      phase: '执行中',
+      phaseKind: 'tool',
+      detail: '',
+      totalTokens: 0,
+      source: 'state',
+      _dirKey: '',
+      _genericTitle: false,
+    });
+  }
+
+  active.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  recentCandidates.sort((a, b) => b._sortUpdatedAt - a._sortUpdatedAt);
+
+  return {
+    active: active.slice(0, 8).map(({ _dirKey, _genericTitle, ...rest }) => rest),
+    queued: queued.slice(0, 8),
+    recent: recentCandidates.slice(0, 5).map(({ _sortUpdatedAt, ...rest }) => rest),
+  };
+}
+
+export function createOpenCodeStudioService({
+  stateDir = DEFAULT_STATE_DIR,
+  now = Date.now,
+  execFile = execFileAsync,
+  isPidAlive = defaultIsPidAlive,
+  currentPid = process.pid,
+  existsSync = fs.existsSync,
+  homedir = os.homedir,
+  dbPath,
+  sqliteBin,
+  sqliteExecFile,
+} = {}) {
+  let pgrepCache = { checkedAt: 0, running: false, inFlight: null };
+  let quotaCache = { fetchedAt: 0, value: null, inFlight: null };
+  let tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+  const untrackedStartedByCid = new Map();
+  const dbPromotedByCid = new Map();
+
+  const rememberScoped = (map, key, val) => {
+    if (map.size > 64) map.clear();
+    map.set(key, val);
+  };
+
+  const shouldQuerySqlite = Boolean(sqliteExecFile || dbPath || execFile === execFileAsync);
+  const effectiveDbPath = dbPath || path.join(homedir(), '.local', 'share', 'opencode', 'opencode.db');
+  const dbRunner = sqliteExecFile || execFile;
+
+  function resolveSqliteBinary() {
+    if (sqliteBin) return sqliteBin;
+    try {
+      if (existsSync('/usr/bin/sqlite3')) return '/usr/bin/sqlite3';
+    } catch {}
+    return 'sqlite3';
+  }
+
+  async function checkPgrepRunning() {
+    const ts = now();
+    if (pgrepCache.checkedAt > 0 && ts - pgrepCache.checkedAt < PGREP_CACHE_TTL_MS) {
+      return pgrepCache.running;
+    }
+    if (pgrepCache.inFlight) return pgrepCache.inFlight;
+    const task = (async () => {
+      let running = false;
+      try {
+        const res = await execFile('pgrep', ['-f', 'opencode run'], { timeout: 800, maxBuffer: 64 * 1024 });
+        const stdout = typeof res === 'string' ? res : String(res?.stdout || '');
+        const pids = stdout
+          .split(/\r?\n/)
+          .map((line) => Number.parseInt(line.trim(), 10))
+          .filter((pid) => Number.isSafeInteger(pid) && pid > 0 && pid !== currentPid);
+        running = pids.length > 0;
+      } catch {
+        running = false;
+      }
+      pgrepCache.checkedAt = now();
+      pgrepCache.running = running;
+      return running;
+    })().finally(() => {
+      pgrepCache.inFlight = null;
+    });
+    pgrepCache.inFlight = task;
+    return task;
+  }
+
+  async function fetchQuota(opencodeRunning) {
+    const ts = now();
+    const ttl = opencodeRunning ? QUOTA_RUNNING_TTL_MS : QUOTA_IDLE_TTL_MS;
+    if (quotaCache.value && quotaCache.fetchedAt > 0 && ts - quotaCache.fetchedAt < ttl) {
+      return quotaCache.value;
+    }
+    if (quotaCache.inFlight) return quotaCache.inFlight;
+    const task = (async () => {
+      const bin = resolveOpenCodeBinary({ existsSync, homedir });
+      try {
+        const res = await execFile(bin, ['stats', '--models', '--days', '30', '--json'], {
+          timeout: 5000,
+          maxBuffer: 512 * 1024,
+        });
+        const stdout = typeof res === 'string' ? res : String(res?.stdout || '');
+        const parsed = parseOpenCodeStatsJson(stdout);
+        if (parsed) {
+          const val = { ...parsed, updatedAt: now() };
+          quotaCache.value = val;
+          quotaCache.fetchedAt = val.updatedAt;
+          return val;
+        }
+      } catch {}
+      if (quotaCache.value) {
+        return { ...quotaCache.value, stale: true };
+      }
+      return {
+        ok: false,
+        totalTokens: 0,
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cacheHitPct: 0,
+        sessions: 0,
+        prompts: 0,
+        steps: 0,
+        updatedAt: now(),
+      };
+    })().finally(() => {
+      quotaCache.inFlight = null;
+    });
+    quotaCache.inFlight = task;
+    return task;
+  }
+
+  async function fetchDbTasks(opencodeRunning) {
+    if (!shouldQuerySqlite) {
+      return { rows: [], todayTokens: 0, updatedAt: now() };
+    }
+    let dbExists = false;
+    try {
+      dbExists = Boolean(existsSync(effectiveDbPath));
+    } catch {
+      dbExists = false;
+    }
+    if (!dbExists) {
+      return { rows: [], todayTokens: 0, updatedAt: now() };
+    }
+
+    const ts = now();
+    const anyDbPromoted = Array.from(dbPromotedByCid.values()).some(Boolean);
+    const ttl = (opencodeRunning || anyDbPromoted) ? TASKS_RUNNING_TTL_MS : TASKS_IDLE_TTL_MS;
+    if (tasksCache.value && tasksCache.fetchedAt > 0 && ts - tasksCache.fetchedAt < ttl) {
+      return tasksCache.value;
+    }
+    if (tasksCache.inFlight) return tasksCache.inFlight;
+
+    const task = (async () => {
+      const bin = resolveSqliteBinary();
+      const d = new Date(now());
+      d.setHours(0, 0, 0, 0);
+      const rawMidnight = Math.floor(d.getTime());
+      const todayStartMs = Number.isSafeInteger(rawMidnight) && rawMidnight >= 0 ? rawMidnight : 0;
+      const sql = [
+        'SELECT s.id, s.title, s.directory, s.model,',
+        '  s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read,',
+        '  s.time_created, s.time_updated, s.time_busy, s.time_idle, s.idle_outcome,',
+        "  (SELECT p.type || '::' || substr(p.data, 1, 600)",
+        '   FROM session_part p WHERE p.session_id = s.id',
+        '   ORDER BY p.time_updated DESC, p.ordinal DESC LIMIT 1) AS latest_part,',
+        '  (SELECT COALESCE(SUM(t.tokens_input + t.tokens_output + t.tokens_reasoning + t.tokens_cache_read), 0)',
+        `   FROM session_v2 t WHERE t.time_updated >= ${todayStartMs}) AS today_tokens`,
+        'FROM session_v2 s',
+        'WHERE s.time_archived IS NULL',
+        'ORDER BY s.time_updated DESC',
+        'LIMIT 24;',
+      ].join(' ');
+      try {
+        const res = await dbRunner(
+          bin,
+          ['-readonly', '-json', '-cmd', '.timeout 200', effectiveDbPath, sql],
+          { timeout: 1800, maxBuffer: 256 * 1024 }
+        );
+        const stdout = typeof res === 'string' ? res : String(res?.stdout || '');
+        const trimmed = stdout.trim();
+        let rows = [];
+        if (trimmed) {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) rows = parsed;
+        }
+        const todayTokens = rows.length > 0 ? toNonNegInt(rows[0]?.today_tokens) : 0;
+        const val = { rows, todayTokens, updatedAt: now() };
+        tasksCache.value = val;
+        tasksCache.fetchedAt = val.updatedAt;
+        return val;
+      } catch {
+        if (tasksCache.value) {
+          return { ...tasksCache.value, stale: true };
+        }
+        return { rows: [], todayTokens: 0, updatedAt: now() };
+      }
+    })().finally(() => {
+      tasksCache.inFlight = null;
+    });
+    tasksCache.inFlight = task;
+    return task;
+  }
+
+  async function getStatus(opts = {}) {
+    const safeCid = sanitizeConversationId(typeof opts === 'string' ? opts : opts?.conversationId);
+    const scopeKey = safeCid || '__global__';
+    const enabled = readOpenCodeEnabled(stateDir, safeCid);
+    const state = readOpenCodeState(stateDir, safeCid);
+    const isStateActive = Boolean(state && (state.status === 'running' || state.status === 'collab'));
+
+    let opencodeRunning = false;
+    let stateStatus = '';
+    let stateValid = false;
+
+    if (isStateActive && state.pid) {
+      if (isPidAlive(state.pid)) {
+        opencodeRunning = true;
+        stateStatus = state.status;
+        stateValid = true;
+      } else if (!safeCid) {
+        const pgrepActive = await checkPgrepRunning();
+        if (pgrepActive) {
+          opencodeRunning = true;
+          stateStatus = '';
+          stateValid = false;
+        }
+      }
+    } else if (isStateActive && !state.pid) {
+      const freshNoPid = Boolean(state.updatedAt && now() - state.updatedAt < STALE_NO_PID_MS);
+      if (freshNoPid) {
+        opencodeRunning = true;
+        stateStatus = state.status;
+        stateValid = true;
+      } else if (!safeCid) {
+        const pgrepActive = await checkPgrepRunning();
+        if (pgrepActive) {
+          opencodeRunning = true;
+          stateStatus = state.status;
+          stateValid = true;
+        }
+      }
+    } else if (!safeCid) {
+      const pgrepActive = await checkPgrepRunning();
+      if (pgrepActive) {
+        opencodeRunning = true;
+        stateStatus = '';
+        stateValid = false;
+      }
+    }
+
+    let startedAt = null;
+    if (opencodeRunning) {
+      if (stateValid && state?.startedAt) {
+        startedAt = state.startedAt;
+        untrackedStartedByCid.delete(scopeKey);
+      } else {
+        let fallbackTs = untrackedStartedByCid.get(scopeKey) || 0;
+        if (!fallbackTs) {
+          fallbackTs = now();
+          rememberScoped(untrackedStartedByCid, scopeKey, fallbackTs);
+        }
+        startedAt = fallbackTs;
+      }
+    } else {
+      untrackedStartedByCid.delete(scopeKey);
+    }
+
+    const errTs = state?.updatedAt || state?.mtimeMs || 0;
+    const quotaLimited = Boolean(
+      state &&
+      state.lastError === 'quota_429' &&
+      errTs > 0 &&
+      now() - errTs <= QUOTA_429_WINDOW_MS
+    );
+
+    const dbResult = await fetchDbTasks(opencodeRunning);
+    const activeWindowMs = (stateValid || opencodeRunning) ? 12 * 60 * 1000 : 45 * 1000;
+    const merged = mergeOpenCodeTasks({
+      state,
+      stateValid,
+      dbSessions: dbResult.rows,
+      now: now(),
+      activeWindowMs,
+      conversationId: safeCid,
+    });
+    if (!opencodeRunning && merged.active.length > 0) {
+      opencodeRunning = true;
+      startedAt = merged.active[0].startedAt || now();
+      rememberScoped(dbPromotedByCid, scopeKey, true);
+    } else {
+      dbPromotedByCid.delete(scopeKey);
+    }
+
+    const rawQuota = await fetchQuota(opencodeRunning);
+    const quota = { ...rawQuota, quotaLimited };
+    const selectedModel = readOpenCodeModel(stateDir, safeCid);
+
+    return {
+      ok: true,
+      conversationId: safeCid,
+      enabled,
+      selectedModel,
+      opencodeRunning,
+      stateStatus,
+      task: stateValid && state?.task ? state.task : '',
+      model: stateValid && state?.model ? state.model : '',
+      branch: stateValid && state?.branch ? state.branch : '',
+      startedAt,
+      lastError: state?.lastError || '',
+      quota,
+      tasks: {
+        active: merged.active,
+        queued: merged.queued,
+        recent: merged.recent,
+        todayTokens: dbResult.todayTokens,
+        updatedAt: dbResult.updatedAt,
+        ...(dbResult.stale ? { stale: true } : {}),
+      },
+    };
+  }
+
+  function setEnabled(nextEnabled, conversationId = '') {
+    const safeCid = sanitizeConversationId(conversationId);
+    const enabled = writeOpenCodeEnabled(Boolean(nextEnabled), stateDir, safeCid);
+    return { ok: true, conversationId: safeCid, enabled };
+  }
+
+  function setModel(selection, conversationId = '') {
+    const safeCid = sanitizeConversationId(conversationId || selection?.conversationId);
+    const selectedModel = writeOpenCodeModel(selection, stateDir, safeCid);
+    if (!selectedModel) return { ok: false, error: 'invalid_model_spec' };
+    return { ok: true, conversationId: safeCid, selectedModel };
+  }
+
+  function resetCaches() {
+    pgrepCache = { checkedAt: 0, running: false, inFlight: null };
+    quotaCache = { fetchedAt: 0, value: null, inFlight: null };
+    tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+    untrackedStartedByCid.clear();
+    dbPromotedByCid.clear();
+  }
+
+  return {
+    getStatus,
+    setEnabled,
+    setModel,
+    checkPgrepRunning,
+    fetchQuota,
+    fetchDbTasks,
+    resetCaches,
+  };
+}
+
+const defaultService = createOpenCodeStudioService();
+
+export function resetOpenCodeStudioCachesForTest() {
+  defaultService.resetCaches();
+}
+
+export async function handleOpenCodeStudioBinding(
+  rpc,
+  entry,
+  payload,
+  executionContextId,
+  { isTrustedHostContext, resolveTrustedBroadcastContextId, sendFireAndForgetEval, service } = {}
+) {
+  if (typeof isTrustedHostContext !== 'function' || typeof sendFireAndForgetEval !== 'function') {
+    return;
+  }
+
+  const initialCtx =
+    typeof executionContextId === 'number' ? entry?.contextFrames?.get?.(executionContextId) : undefined;
+  const expectedDocGen = typeof entry?.sidebarDocument === 'number' ? entry.sidebarDocument : null;
+  const checkCtx = () =>
+    isTrustedHostContext(entry, executionContextId, expectedDocGen, {
+      stopped: Boolean(rpc?.channelOrchestrator?.services?._opencodeStudioStopped),
+      expectedContext: initialCtx,
+    });
+  if (!checkCtx()) return;
+
+  if (
+    typeof payload !== 'string' ||
+    payload.length > OPENCODE_STUDIO_MAX_PAYLOAD ||
+    Buffer.byteLength(payload, 'utf8') > OPENCODE_STUDIO_MAX_PAYLOAD
+  ) {
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return;
+  }
+  if (!isPlainObject(parsed)) return;
+
+  const reqId = Number.isSafeInteger(parsed.id) && parsed.id >= 0 ? parsed.id : null;
+  if (reqId === null) return;
+
+  const action = typeof parsed.action === 'string' ? parsed.action.trim() : '';
+  const sendResolve = async (res, raw = false) => {
+    const safeId = Number(reqId) | 0;
+    const rExpr = raw ? serializeJsonForEval(res) : formatJsonArgForEval(res);
+    const expr = `(() => { const r = ${rExpr}; if (typeof window.__agPrismOpenCodeStudioResolve === 'function') window.__agPrismOpenCodeStudioResolve(${safeId}, r); else if (window.__agPrismOpenCodeStudioBridge && typeof window.__agPrismOpenCodeStudioBridge.resolve === 'function') window.__agPrismOpenCodeStudioBridge.resolve(${safeId}, r); })()`;
+    await sendFireAndForgetEval(entry.session, expr, executionContextId);
+  };
+
+  const cdp = typeof rpc?.getCdp === 'function' ? rpc.getCdp() : null;
+  const readableCfg = typeof cdp?.readConfig === 'function' ? cdp.readConfig() : null;
+  const channelEnabled =
+    typeof cdp?.shouldEnableOpenCodeStudio === 'function'
+      ? cdp.shouldEnableOpenCodeStudio(readableCfg)
+      : !readableCfg || (readableCfg.opencodeStudio !== 'off' && readableCfg.opencodeStudio !== false);
+  if (!channelEnabled) {
+    const disabledRes = { ok: false, error: 'opencode_studio_disabled' };
+    if (checkCtx()) await sendResolve(disabledRes, true);
+    return disabledRes;
+  }
+
+  if (!OPENCODE_STUDIO_ALLOWED_ACTIONS.has(action)) {
+    const errRes = { ok: false, error: `Unknown opencode studio action: ${action || 'empty'}` };
+    if (checkCtx()) await sendResolve(errRes, true);
+    return errRes;
+  }
+
+  const actionPayload = isPlainObject(parsed.payload)
+    ? parsed.payload
+    : (isPlainObject(parsed.input) ? parsed.input : {});
+  const conversationId = sanitizeConversationId(actionPayload.conversationId);
+  const svc = service || defaultService;
+
+  let result;
+  let broadcastPatch = null;
+  try {
+    if (!checkCtx()) return;
+    if (action === 'get-status') {
+      result = await svc.getStatus({ conversationId });
+    } else if (action === 'set-enabled') {
+      const rawEnabled = actionPayload.enabled;
+      if (typeof rawEnabled !== 'boolean' && rawEnabled !== 'on' && rawEnabled !== 'off') {
+        result = { ok: false, error: 'invalid_enabled_value' };
+      } else {
+        const nextEnabled = typeof rawEnabled === 'boolean' ? rawEnabled : rawEnabled === 'on';
+        svc.setEnabled(nextEnabled, conversationId);
+        broadcastPatch = conversationId ? { conversationId, enabled: nextEnabled } : { enabled: nextEnabled };
+        result = await svc.getStatus({ conversationId });
+      }
+    } else if (action === 'set-model') {
+      const setRes = svc.setModel(actionPayload, conversationId);
+      if (!setRes.ok) {
+        result = setRes;
+      } else {
+        broadcastPatch = conversationId
+          ? { conversationId, selectedModel: setRes.selectedModel }
+          : { selectedModel: setRes.selectedModel };
+        result = await svc.getStatus({ conversationId });
+      }
+    }
+  } catch (err) {
+    result = { ok: false, error: sanitizeSecretText(err?.message || err) };
+  }
+
+  if (checkCtx()) {
+    await sendResolve(result);
+  }
+
+  if (broadcastPatch && result?.ok && typeof resolveTrustedBroadcastContextId === 'function') {
+    const sessions = rpc?.sessionRegistry?.sessions;
+    if (sessions && typeof sessions.values === 'function') {
+      const patchExpr = `try { window.__agPrismOpenCodeStudio?.applyExternalUpdate?.(${serializeJsonForEval(broadcastPatch)}); } catch {}`;
+      const tasks = [];
+      for (const other of sessions.values()) {
+        if (!other || other === entry || other.opencodeStudioSkipped) continue;
+        const target = resolveTrustedBroadcastContextId(other);
+        if (!target || !target.ok) continue;
+        tasks.push(sendFireAndForgetEval(other.session, patchExpr, target.contextId, 2000));
+      }
+      if (tasks.length > 0) await Promise.allSettled(tasks);
+    }
+  }
+
+  return result;
+}

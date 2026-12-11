@@ -1,0 +1,11 @@
+{
+  "name": "opencode-master",
+  "displayName": "OpenCode Master",
+  "version": "1.0.0",
+  "description": "Always-on master-controller mode: Antigravity automatically plans, dispatches coding work to local OpenCode (Google AI Ultra), verifies tests, and reviews diffs before handing back.",
+  "suggestedPrompts": [
+    "Implement this feature across the module and review the result",
+    "Fix this bug, add a regression test, and verify the build",
+    "Refactor this component cleanly without changing external behavior"
+  ]
+}

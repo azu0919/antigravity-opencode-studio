@@ -1,0 +1,25 @@
+{
+  "name": "antigravity-opencode-studio",
+  "version": "1.0.0",
+  "description": "Local master-controller workflow & borderless dual-robot live task monitor uniting Antigravity, OpenCode (Google AI Ultra), agy-fast, and Obsidian Prism.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "install-all": "node scripts/install.mjs --reload-prism",
+    "install:dry-run": "node scripts/install.mjs --dry-run",
+    "uninstall-prism": "node scripts/patch-obsidian-prism.mjs --uninstall",
+    "doctor": "node scripts/doctor.mjs",
+    "test": "node --test scripts/patch-obsidian-prism.test.mjs plugins/opencode-master/scripts/opencode-parallel.test.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "opencode",
+    "obsidian-prism",
+    "agy-fast",
+    "google-ai-ultra",
+    "ai-coding-agent"
+  ]
+}
