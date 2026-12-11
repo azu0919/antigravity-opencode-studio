@@ -8,7 +8,7 @@
 
 把下面这段话直接复制发给你的 Antigravity（把仓库地址换成实际的 GitHub URL）：
 
-> 帮我克隆 `https://github.com/<your-username>/antigravity-opencode-studio`，严格按照仓库里的 `AI_INSTALL.md` 为我本机完成安装、配置、体检与热重载生效；如果需要我手动登录 Google AI Ultra 账号或点确认，再提醒我。
+> 帮我克隆 `https://github.com/azu0919/antigravity-opencode-studio`，严格按照仓库里的 `AI_INSTALL.md` 为我本机完成安装、配置、体检与热重载生效；如果需要我手动登录 Google AI Ultra 账号或点确认，再提醒我。
 
 AI 会自动读取 [`AI_INSTALL.md`](./AI_INSTALL.md)，检查缺项、运行幂等安装器并验证全部单测与通道预算。
 
@@ -62,7 +62,7 @@ AI 会自动读取 [`AI_INSTALL.md`](./AI_INSTALL.md)，检查缺项、运行幂
 
 ### 安装与体检命令
 ```bash
-git clone https://github.com/<your-username>/antigravity-opencode-studio.git
+git clone https://github.com/azu0919/antigravity-opencode-studio.git
 cd antigravity-opencode-studio
 
 # 1. 环境体检
