@@ -7,8 +7,8 @@ Antigravity acts as the **local master controller** (planning, codebase explorat
 When the user states a request, route automatically without waiting for `/delegate`:
 
 - **Auto-dispatch to `opencode`**: substantive coding work — new features, multi-file edits (`>= 3` files or `> 40` lines), refactors, test authoring, or multi-repo batch changes — unless the user explicitly asks you to edit directly ("自己改" / "不用 opencode") **or** the local toggle `~/.gemini/cache/opencode-master/enabled` is `off`.
-- **Check per-conversation toggle before dispatch**: Always pass the current conversation's ID (`AGY_CONVERSATION_ID="<your Conversation ID>"`, from `<user_information>`) when checking `enabled` or `model`:
-  `AGY_CONVERSATION_ID="<cid>" node "$HOME/.gemini/config/plugins/opencode-master/scripts/opencode-state.mjs" enabled` (reads `sessions/<cid>/enabled` with fallback to global `enabled`). If `off`, handle the coding edit directly in Antigravity without calling `opencode`.
+- **Check per-conversation toggle freshly on EVERY new coding turn (NEVER rely on prior-turn memory)**: The user can flip the live Obsidian Prism ON/OFF switch between messages. Always run:
+  `AGY_CONVERSATION_ID="<cid>" node "$HOME/.gemini/config/plugins/opencode-master/scripts/opencode-state.mjs" enabled` (pass your `<user_information>` Conversation ID; reads `sessions/<cid>/enabled` with fallback to global `enabled`). Only handle `>= 3` files / `> 40` lines directly in Antigravity if the live command actually outputs `off`.
 - **Handle directly in Antigravity**: pure Q&A, research, architecture/planning, code explanation, image generation, browser tasks, docs/config edits, small focused edits (`<= 2` files and `<= 40` lines — avoids handoff overhead at the exact same `Gemini 4 Neon Extra High` quality), and all final testing/review.
 
 ## Dispatch & Review Loop
