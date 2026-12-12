@@ -32,6 +32,15 @@ const QUOTA_IDLE_TTL_MS = 20000;
 const QUOTA_RUNNING_TTL_MS = 5000;
 const TASKS_RUNNING_TTL_MS = 2000;
 const TASKS_IDLE_TTL_MS = 8000;
+const STREAM_CACHE_TTL_MS = 1200;
+const STREAM_MAX_BYTES = 28 * 1024;
+const STREAM_TRANSLATE_MAX_BYTES = 36 * 1024;
+const STREAM_TRANSLATE_WAIT_MS = 450;
+const STREAM_TRANSLATE_MAX_ITEMS = 8;
+const STREAM_TRANSLATE_CONCURRENCY = 3;
+const STREAM_TRANSLATE_CACHE_MAX = 256;
+const STREAM_ACTIVE_WINDOW_MS = 45 * 1000;
+const SESSION_ID_RE = /^[a-zA-Z0-9_:-]{4,120}$/;
 const STATE_JOBS_MAX = 20;
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
 const CID_TAG_RE = /\[cid:([a-zA-Z0-9_-]{6,16})\]/i;
@@ -537,6 +546,411 @@ export function parseLatestPartActivity(rawPart) {
   return fallback;
 }
 
+function cleanStreamText(text, maxLen = 1200, keepNewlines = true) {
+  if (typeof text !== 'string' || !text) return '';
+  const redacted = sanitizeSecretText(text);
+  if (keepNewlines) {
+    const normalized = redacted
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return normalized.length > maxLen ? normalized.slice(0, maxLen).trimEnd() : normalized;
+  }
+  return redacted.replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function classifyToolPhase(toolName, code) {
+  let phase = '执行工具';
+  let phaseKind = 'tool';
+  if (code.includes('apply_edits') || toolName === 'apply_edits') {
+    phase = '批量改代码';
+    phaseKind = 'edit';
+  } else if (code.includes('batch_search') || toolName === 'batch_search') {
+    phase = '批量搜代码';
+    phaseKind = 'read';
+  } else if (code.includes('quick_outline') || code.includes('read_slices') || toolName === 'quick_outline' || toolName === 'read_slices') {
+    phase = '读代码结构';
+    phaseKind = 'read';
+  } else if (code.includes('run_checks') || code.includes('node --test') || toolName === 'run_checks') {
+    phase = '跑校验测试';
+    phaseKind = 'test';
+  } else if (toolName === 'edit' || toolName === 'write') {
+    phase = '修改文件';
+    phaseKind = 'edit';
+  } else if (toolName === 'read' || toolName === 'grep' || toolName === 'glob') {
+    phase = '查阅代码';
+    phaseKind = 'read';
+  } else if (toolName === 'bash' || toolName === 'shell') {
+    phase = '执行命令';
+    phaseKind = 'test';
+  }
+  return { phase, phaseKind };
+}
+
+function extractToolTextValue(val) {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    const parts = [];
+    for (const item of val) {
+      if (typeof item === 'string') parts.push(item);
+      else if (isPlainObject(item) && typeof item.text === 'string') parts.push(item.text);
+    }
+    return parts.join('\n');
+  }
+  if (isPlainObject(val)) {
+    if (typeof val.message === 'string') return val.message;
+    if (typeof val.text === 'string') return val.text;
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function formatToolBodyPreview(toolName, inp, code, command) {
+  if (code) return code;
+  if (command) return command;
+  if (!isPlainObject(inp)) return '';
+  if (toolName === 'edit') {
+    const oldStr = typeof inp.oldString === 'string' ? inp.oldString : (typeof inp.old_string === 'string' ? inp.old_string : '');
+    const newStr = typeof inp.newString === 'string' ? inp.newString : (typeof inp.new_string === 'string' ? inp.new_string : '');
+    if (oldStr || newStr) {
+      const chunks = [];
+      if (oldStr) chunks.push('- ' + oldStr.slice(0, 320));
+      if (newStr) chunks.push('+ ' + newStr.slice(0, 420));
+      return chunks.join('\n');
+    }
+  }
+  if (toolName === 'write' && typeof inp.content === 'string') {
+    return inp.content;
+  }
+  if (Array.isArray(inp.edits) && inp.edits.length > 0) {
+    const lines = [];
+    for (const ed of inp.edits.slice(0, 4)) {
+      if (!isPlainObject(ed)) continue;
+      if (typeof ed.path === 'string') lines.push(ed.path);
+      if (Array.isArray(ed.hunks) && ed.hunks[0] && typeof ed.hunks[0].replacement === 'string') {
+        lines.push('+ ' + ed.hunks[0].replacement.slice(0, 240));
+      } else if (typeof ed.create === 'string') {
+        lines.push('+ ' + ed.create.slice(0, 240));
+      }
+    }
+    if (lines.length > 0) return lines.join('\n');
+  }
+  const keys = Object.keys(inp);
+  if (keys.length === 0) return '';
+  if (keys.length === 1 && (keys[0] === 'path' || keys[0] === 'filePath' || keys[0] === 'pattern' || keys[0] === 'query')) {
+    return '';
+  }
+  try {
+    return JSON.stringify(inp, null, 2);
+  } catch {
+    return '';
+  }
+}
+
+export function parseStreamPart(row) {
+  if (!isPlainObject(row)) return null;
+  const partType = typeof row.type === 'string' ? row.type.trim().toLowerCase() : '';
+  if (partType !== 'reasoning' && partType !== 'tool' && partType !== 'text') return null;
+
+  let parsed = null;
+  let rawJson = '';
+  if (isPlainObject(row.data)) {
+    parsed = row.data;
+  } else if (typeof row.data === 'string') {
+    rawJson = row.data.trim();
+    if (rawJson.startsWith('{')) {
+      try {
+        const obj = JSON.parse(rawJson);
+        if (isPlainObject(obj)) parsed = obj;
+      } catch {}
+    }
+  }
+
+  const messageId = sanitizeShortStr(row.message_id, 120);
+  const ordinal = toNonNegInt(row.ordinal);
+  const callId = sanitizeShortStr(row.call_id, 120);
+  const timeCreated = toNonNegInt(row.time_created);
+  const timeUpdated = toNonNegInt(row.time_updated);
+  const key = `${messageId || 'm'}:${ordinal}`;
+
+  if (partType === 'reasoning') {
+    const rawText = typeof parsed?.text === 'string'
+      ? parsed.text
+      : (findJsonStringField(rawJson, 'text')?.value || '');
+    if (!rawText || !rawText.trim()) return null;
+    const normalized = rawText.replace(/\r\n?/g, '\n').trim();
+    let title = '';
+    let body = '';
+    const headMatch = /^\*\*([^*\n]{1,140})\*\*(?:\s*\n+([\s\S]*)|\s+([\s\S]*))?$/.exec(normalized);
+    if (headMatch) {
+      title = cleanStreamText(headMatch[1], 120, false);
+      body = cleanStreamText(headMatch[2] ?? headMatch[3] ?? '', 1400, true);
+    } else {
+      body = cleanStreamText(normalized, 1400, true);
+    }
+    if (!title && !body) return null;
+    return {
+      key,
+      messageId,
+      ordinal,
+      type: 'reasoning',
+      callId,
+      timeCreated,
+      timeUpdated,
+      title,
+      body,
+    };
+  }
+
+  if (partType === 'tool') {
+    let toolName = '';
+    let code = '';
+    let command = '';
+    let filePath = '';
+    let pattern = '';
+    let description = '';
+    let inp = null;
+
+    if (parsed) {
+      toolName = String(parsed.name || parsed.tool || '').trim().toLowerCase();
+      inp =
+        (isPlainObject(parsed.state?.input) && parsed.state.input) ||
+        (isPlainObject(parsed.input) && parsed.input) ||
+        (isPlainObject(parsed.args) && parsed.args) ||
+        null;
+      const src = inp || parsed;
+      code = typeof src.code === 'string' ? src.code : (typeof parsed.code === 'string' ? parsed.code : '');
+      command = typeof src.command === 'string'
+        ? src.command
+        : (typeof src.cmd === 'string' ? src.cmd : (typeof parsed.command === 'string' ? parsed.command : ''));
+      filePath = typeof src.filePath === 'string'
+        ? src.filePath
+        : (typeof src.file_path === 'string'
+          ? src.file_path
+          : (typeof src.path === 'string'
+            ? src.path
+            : (Array.isArray(src.edits) && typeof src.edits[0]?.path === 'string'
+              ? src.edits[0].path
+              : (Array.isArray(src.paths) && typeof src.paths[0] === 'string'
+                ? src.paths[0]
+                : (Array.isArray(src.lineRanges) && typeof src.lineRanges[0] === 'string'
+                  ? src.lineRanges[0]
+                  : (typeof parsed.filePath === 'string' ? parsed.filePath : (typeof parsed.path === 'string' ? parsed.path : '')))))));
+      pattern = typeof src.pattern === 'string'
+        ? src.pattern
+        : (typeof src.query === 'string'
+          ? src.query
+          : (Array.isArray(src.queries) && typeof src.queries[0]?.pattern === 'string' ? src.queries[0].pattern : ''));
+      description = typeof src.description === 'string' ? src.description : '';
+    } else {
+      const mName = findJsonStringField(rawJson, 'name');
+      const mTool = findJsonStringField(rawJson, 'tool');
+      if (mName && mTool) {
+        toolName = (mName.index <= mTool.index ? mName.value : mTool.value).trim().toLowerCase();
+      } else {
+        toolName = String((mName || mTool)?.value || '').trim().toLowerCase();
+      }
+      code = findJsonStringField(rawJson, 'code')?.value || '';
+      command = findJsonStringField(rawJson, 'command')?.value || findJsonStringField(rawJson, 'cmd')?.value || '';
+      filePath = findJsonStringField(rawJson, 'filePath')?.value ||
+        findJsonStringField(rawJson, 'file_path')?.value ||
+        findJsonStringField(rawJson, 'path')?.value || '';
+      pattern = findJsonStringField(rawJson, 'pattern')?.value || findJsonStringField(rawJson, 'query')?.value || '';
+      description = findJsonStringField(rawJson, 'description')?.value || '';
+    }
+
+    const rawStatus = String(
+      parsed?.state?.status || parsed?.status || findJsonStringField(rawJson, 'status')?.value || ''
+    ).trim().toLowerCase();
+    const status =
+      rawStatus === 'error' || rawStatus === 'failed'
+        ? 'error'
+        : (rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'success' ? 'completed' : 'running');
+
+    const { phase, phaseKind } = classifyToolPhase(toolName, code);
+    const rawTarget = filePath || command || extractCodeTarget(code) || pattern || description || toolName;
+    const target = cleanStreamText(rawTarget, 160, false);
+    const rawBody = formatToolBodyPreview(toolName, inp, code, command);
+    const body = cleanStreamText(rawBody, 800, true);
+
+    let rawOutput = '';
+    if (parsed) {
+      const st = isPlainObject(parsed.state) ? parsed.state : null;
+      const errText = extractToolTextValue(st?.error ?? parsed.error);
+      const outText = extractToolTextValue(st?.output ?? parsed.output ?? st?.content);
+      rawOutput = status === 'error' ? (errText || outText) : (errText || outText);
+    } else {
+      rawOutput = findJsonStringField(rawJson, 'error')?.value || findJsonStringField(rawJson, 'output')?.value || '';
+    }
+    const outputPreview = cleanStreamText(rawOutput, 400, true);
+
+    return {
+      key,
+      messageId,
+      ordinal,
+      type: 'tool',
+      callId,
+      timeCreated,
+      timeUpdated,
+      toolName: cleanStreamText(toolName || 'tool', 48, false) || 'tool',
+      phase,
+      phaseKind,
+      status,
+      target,
+      body,
+      outputPreview,
+    };
+  }
+
+  const rawText = typeof parsed?.text === 'string'
+    ? parsed.text
+    : (findJsonStringField(rawJson, 'text')?.value || '');
+  if (!rawText || !rawText.trim()) return null;
+  const body = cleanStreamText(rawText, 1200, true);
+  if (!body) return null;
+  return {
+    key,
+    messageId,
+    ordinal,
+    type: 'text',
+    callId,
+    timeCreated,
+    timeUpdated,
+    body,
+  };
+}
+
+function boundStreamItems(items, maxBytes = STREAM_MAX_BYTES) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { items: [], truncated: false };
+  }
+  const out = items.slice();
+  let truncated = false;
+  while (out.length > 1 && Buffer.byteLength(JSON.stringify(out), 'utf8') > maxBytes) {
+    out.shift();
+    truncated = true;
+  }
+  if (out.length === 1 && Buffer.byteLength(JSON.stringify(out), 'utf8') > maxBytes) {
+    const only = { ...out[0] };
+    if (typeof only.body === 'string' && only.body.length > 600) only.body = only.body.slice(0, 600);
+    if (typeof only.bodyZh === 'string' && only.bodyZh.length > 600) only.bodyZh = only.bodyZh.slice(0, 600);
+    if (typeof only.outputPreview === 'string' && only.outputPreview.length > 200) only.outputPreview = only.outputPreview.slice(0, 200);
+    out[0] = only;
+    truncated = true;
+  }
+  return { items: out, truncated };
+}
+
+function isMostlyCjk(text) {
+  if (typeof text !== 'string' || !text) return false;
+  const cjk = text.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g);
+  if (!cjk || cjk.length === 0) return false;
+  const letters = text.match(/\p{L}/gu);
+  const total = Math.max(cjk.length, letters ? letters.length : 0);
+  return total > 0 && cjk.length / total >= 0.3;
+}
+
+function buildReasoningTranslateSource(item) {
+  const title = typeof item?.title === 'string' ? item.title.trim() : '';
+  const body = typeof item?.body === 'string' ? item.body.trim() : '';
+  const src = title ? (body ? `**${title}**\n\n${body}` : `**${title}**`) : body;
+  return { src, hasTitle: Boolean(title) };
+}
+
+function stripOuterBold(line) {
+  const trimmed = line.trim();
+  if (trimmed.startsWith('**') && trimmed.endsWith('**') && trimmed.length >= 4) {
+    if (!/^\*{3}[^*]+\*{3}$/.test(trimmed)) {
+      return trimmed.slice(2, -2).trim();
+    }
+  }
+  if (trimmed.startsWith('**') && !trimmed.startsWith('***')) {
+    return trimmed.slice(2).trim();
+  }
+  return trimmed;
+}
+
+function parseTranslatedReasoning(rawText, hasTitle) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  const normalized = rawText
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!normalized) return null;
+
+  if (!hasTitle) {
+    const bodyZh = cleanStreamText(normalized, 1400, true);
+    return bodyZh ? { titleZh: '', bodyZh } : null;
+  }
+
+  const nlIdx = normalized.indexOf('\n');
+  let rawTitle = '';
+  let rawBody = '';
+  if (nlIdx >= 0) {
+    rawTitle = stripOuterBold(normalized.slice(0, nlIdx));
+    rawBody = normalized.slice(nlIdx + 1);
+  } else {
+    const inlineBold = /^\*\*\s*(.+?)\s*\*\*\s+([\s\S]+)$/.exec(normalized);
+    if (inlineBold) {
+      rawTitle = inlineBold[1];
+      rawBody = inlineBold[2];
+    } else {
+      rawTitle = stripOuterBold(normalized);
+      rawBody = '';
+    }
+  }
+
+  const titleZh = cleanStreamText(rawTitle, 120, false);
+  const bodyZh = cleanStreamText(rawBody, 1400, true);
+  if (!titleZh && !bodyZh) return null;
+  return { titleZh, bodyZh };
+}
+
+function buildStateDirWindows(state, stateValid, nowMs) {
+  const stateDirWindows = [];
+  if (!state) return stateDirWindows;
+  if (Array.isArray(state.jobs)) {
+    for (const j of state.jobs) {
+      const key = normalizeDirKey(j?.cwd);
+      if (!key) continue;
+      const stTs = Number(j.startedAt) || Number(state.startedAt) || Number(state.updatedAt) || 0;
+      const endTs = stateValid ? nowMs + 60_000 : ((Number(state.updatedAt) || stTs) + 60_000);
+      stateDirWindows.push({ key, start: Math.max(0, stTs - 15_000), end: endTs });
+    }
+  }
+  const singleKey = normalizeDirKey(state.cwd);
+  if (singleKey && (stateValid || state.startedAt || state.updatedAt)) {
+    const stTs = Number(state.startedAt) || Number(state.updatedAt) || 0;
+    const endTs = stateValid ? nowMs + 60_000 : ((Number(state.updatedAt) || stTs) + 60_000);
+    stateDirWindows.push({ key: singleKey, start: Math.max(0, stTs - 15_000), end: endTs });
+  }
+  return stateDirWindows;
+}
+
+function matchesConversationSession(row, safeCid, stateDirWindows) {
+  if (!safeCid) return true;
+  const cidLower = safeCid.toLowerCase();
+  const cidPrefix = cidLower.slice(0, 8);
+  const rawTitleWithTag = sanitizeShortStr(row?.title, 180);
+  const rowCidTag = extractCidTag(rawTitleWithTag);
+  if (rowCidTag && (rowCidTag === cidPrefix || cidLower.startsWith(rowCidTag))) return true;
+  if (!rowCidTag && Array.isArray(stateDirWindows) && stateDirWindows.length > 0) {
+    const dirKey = normalizeDirKey(sanitizeShortStr(row?.directory, 240));
+    const timeCreated = toNonNegInt(row?.time_created);
+    const timeUpdated = toNonNegInt(row?.time_updated);
+    const timeBusy = toNonNegInt(row?.time_busy);
+    const rowTs = Math.max(timeUpdated, timeBusy, timeCreated);
+    return Boolean(dirKey && stateDirWindows.some((w) => w.key === dirKey && rowTs >= w.start && (timeCreated <= w.end || !timeCreated)));
+  }
+  return false;
+}
+
 function normalizeDirKey(dir) {
   const s = sanitizeShortStr(dir, 240);
   if (!s) return '';
@@ -584,24 +998,7 @@ export function mergeOpenCodeTasks({
   const cidLower = safeCid.toLowerCase();
   const cidPrefix = cidLower.slice(0, 8);
 
-  const stateDirWindows = [];
-  if (safeCid && state) {
-    if (Array.isArray(state.jobs)) {
-      for (const j of state.jobs) {
-        const key = normalizeDirKey(j?.cwd);
-        if (!key) continue;
-        const stTs = Number(j.startedAt) || Number(state.startedAt) || Number(state.updatedAt) || 0;
-        const endTs = stateValid ? nowMs + 60_000 : ((Number(state.updatedAt) || stTs) + 60_000);
-        stateDirWindows.push({ key, start: Math.max(0, stTs - 15_000), end: endTs });
-      }
-    }
-    const singleKey = normalizeDirKey(state.cwd);
-    if (singleKey && (stateValid || state.startedAt || state.updatedAt)) {
-      const stTs = Number(state.startedAt) || Number(state.updatedAt) || 0;
-      const endTs = stateValid ? nowMs + 60_000 : ((Number(state.updatedAt) || stTs) + 60_000);
-      stateDirWindows.push({ key: singleKey, start: Math.max(0, stTs - 15_000), end: endTs });
-    }
-  }
+  const stateDirWindows = safeCid ? buildStateDirWindows(state, stateValid, nowMs) : [];
 
   const active = [];
   const queued = [];
@@ -800,12 +1197,63 @@ export function createOpenCodeStudioService({
   dbPath,
   sqliteBin,
   sqliteExecFile,
+  translateWaitMs = STREAM_TRANSLATE_WAIT_MS,
 } = {}) {
   let pgrepCache = { checkedAt: 0, running: false, inFlight: null };
   let quotaCache = { fetchedAt: 0, value: null, inFlight: null };
   let tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+  const streamCache = new Map();
+  const translationCache = new Map();
+  const translationInFlight = new Map();
   const untrackedStartedByCid = new Map();
   const dbPromotedByCid = new Map();
+  const rawTranslateWaitMs = Number(translateWaitMs);
+  const effectiveTranslateWaitMs = Number.isFinite(rawTranslateWaitMs)
+    ? Math.max(0, Math.floor(rawTranslateWaitMs))
+    : STREAM_TRANSLATE_WAIT_MS;
+  let translationEpoch = 0;
+  let activeTranslations = 0;
+  const translationQueue = [];
+
+  function getTranslationCache(key) {
+    if (!translationCache.has(key)) return null;
+    const val = translationCache.get(key);
+    translationCache.delete(key);
+    translationCache.set(key, val);
+    return val;
+  }
+
+  function setTranslationCache(key, val) {
+    if (translationCache.has(key)) {
+      translationCache.delete(key);
+    } else if (translationCache.size >= STREAM_TRANSLATE_CACHE_MAX) {
+      const oldestKey = translationCache.keys().next().value;
+      if (oldestKey !== undefined) translationCache.delete(oldestKey);
+    }
+    translationCache.set(key, val);
+  }
+
+  function runTranslationSlot(fn) {
+    return new Promise((resolve) => {
+      const start = () => {
+        activeTranslations += 1;
+        Promise.resolve()
+          .then(fn)
+          .catch(() => {})
+          .finally(() => {
+            activeTranslations = Math.max(0, activeTranslations - 1);
+            const next = translationQueue.shift();
+            if (next) next();
+            resolve();
+          });
+      };
+      if (activeTranslations < STREAM_TRANSLATE_CONCURRENCY) {
+        start();
+      } else {
+        translationQueue.push(start);
+      }
+    });
+  }
 
   const rememberScoped = (map, key, val) => {
     if (map.size > 64) map.clear();
@@ -1147,10 +1595,331 @@ export function createOpenCodeStudioService({
     return { ok: true, conversationId: safeCid, selectedModel };
   }
 
+  async function attachReasoningTranslations(
+    parsedItems,
+    { translator, translateMode = 'machine', targetLang = 'zh-CN' } = {}
+  ) {
+    if (!Array.isArray(parsedItems) || parsedItems.length === 0) {
+      return { items: parsedItems || [], stillTranslatingItemKeys: new Set() };
+    }
+
+    const safeMode = String(translateMode || '').trim().toLowerCase() === 'ai' ? 'ai' : 'machine';
+    const safeLang = String(targetLang || 'zh-CN').trim() || 'zh-CN';
+    const canTranslate = Boolean(translator && typeof translator.translateThought === 'function');
+
+    const metaByIndex = new Map();
+    const eligibleIndicesDesc = [];
+    for (let i = parsedItems.length - 1; i >= 0; i -= 1) {
+      const item = parsedItems[i];
+      if (!item || item.type !== 'reasoning') continue;
+      const { src, hasTitle } = buildReasoningTranslateSource(item);
+      if (!src || isMostlyCjk(src)) continue;
+      const key = `${safeMode}\0${safeLang}\0${src}`;
+      metaByIndex.set(i, { src, hasTitle, key });
+      if (eligibleIndicesDesc.length < STREAM_TRANSLATE_MAX_ITEMS) {
+        eligibleIndicesDesc.push(i);
+      }
+    }
+
+    if (eligibleIndicesDesc.length === 0) {
+      return { items: parsedItems, stillTranslatingItemKeys: new Set() };
+    }
+
+    const pendingPromises = new Set();
+    for (const idx of eligibleIndicesDesc) {
+      const meta = metaByIndex.get(idx);
+      if (!meta || translationCache.has(meta.key)) continue;
+      const existing = translationInFlight.get(meta.key);
+      if (existing) {
+        pendingPromises.add(existing);
+        continue;
+      }
+      if (!canTranslate) continue;
+
+      const epoch = translationEpoch;
+      let task;
+      task = runTranslationSlot(async () => {
+        if (epoch !== translationEpoch) return;
+        const res = await translator.translateThought({
+          text: meta.src,
+          mode: safeMode,
+          targetLang: safeLang,
+        });
+        if (res && res.ok && typeof res.text === 'string' && res.text.trim()) {
+          const parsedZh = parseTranslatedReasoning(res.text, meta.hasTitle);
+          if (parsedZh && epoch === translationEpoch) {
+            setTranslationCache(meta.key, parsedZh);
+          }
+        }
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (translationInFlight.get(meta.key) === task) {
+            translationInFlight.delete(meta.key);
+          }
+        });
+      translationInFlight.set(meta.key, task);
+      pendingPromises.add(task);
+    }
+
+    if (pendingPromises.size > 0 && effectiveTranslateWaitMs > 0) {
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(Array.from(pendingPromises)),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, effectiveTranslateWaitMs);
+            if (typeof timer?.unref === 'function') timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    const prioritizedSet = new Set(eligibleIndicesDesc);
+    const stillTranslatingItemKeys = new Set();
+    const outItems = parsedItems.map((item, idx) => {
+      const meta = metaByIndex.get(idx);
+      if (!meta) return item;
+      const hit = getTranslationCache(meta.key);
+      if (hit) {
+        const next = { ...item };
+        if (hit.titleZh) next.titleZh = hit.titleZh;
+        if (hit.bodyZh) next.bodyZh = hit.bodyZh;
+        return next;
+      }
+      if (prioritizedSet.has(idx) && translationInFlight.has(meta.key)) {
+        stillTranslatingItemKeys.add(item.key);
+      }
+      return item;
+    });
+
+    return { items: outItems, stillTranslatingItemKeys };
+  }
+
+  async function fetchRawSessionStream(safeSessionId, safeCid, safeLimit) {
+    const cacheKey = `${safeSessionId}\0${safeCid}\0${safeLimit}`;
+    const ts = now();
+    const cached = streamCache.get(cacheKey);
+    if (cached && cached.value && cached.fetchedAt > 0 && ts - cached.fetchedAt < STREAM_CACHE_TTL_MS) {
+      return cached.value;
+    }
+    if (cached && cached.inFlight) return cached.inFlight;
+
+    const task = (async () => {
+      const bin = resolveSqliteBinary();
+      const sessionSql = [
+        'SELECT id, title, directory, model, time_created, time_updated, time_busy, time_idle, idle_outcome',
+        'FROM session_v2',
+        `WHERE id = '${safeSessionId}' AND time_archived IS NULL`,
+        'LIMIT 1;',
+      ].join(' ');
+      let sessionRow = null;
+      try {
+        const sRes = await dbRunner(
+          bin,
+          ['-readonly', '-json', '-cmd', '.timeout 200', effectiveDbPath, sessionSql],
+          { timeout: 1800, maxBuffer: 64 * 1024 }
+        );
+        const sOut = (typeof sRes === 'string' ? sRes : String(sRes?.stdout || '')).trim();
+        if (sOut) {
+          const parsedRows = JSON.parse(sOut);
+          if (Array.isArray(parsedRows) && isPlainObject(parsedRows[0])) {
+            sessionRow = parsedRows[0];
+          }
+        }
+      } catch {
+        return { ok: false, error: 'session_query_failed' };
+      }
+      if (!sessionRow) {
+        return { ok: false, error: 'session_not_found' };
+      }
+
+      const nowMs = now();
+      if (safeCid) {
+        const state = readOpenCodeState(stateDir, safeCid);
+        const hasAlivePid = Boolean(
+          state && (
+            (state.pid && isPidAlive(state.pid)) ||
+            (Array.isArray(state.jobs) && state.jobs.some((j) => j.pid && isPidAlive(j.pid)))
+          )
+        );
+        const stateValid = Boolean(
+          state && (hasAlivePid || (!state.pid && state.updatedAt && nowMs - state.updatedAt <= STALE_NO_PID_MS))
+        );
+        const stateDirWindows = buildStateDirWindows(state, stateValid, nowMs);
+        if (!matchesConversationSession(sessionRow, safeCid, stateDirWindows)) {
+          return { ok: false, error: 'session_not_found' };
+        }
+      }
+
+      const partsSql = [
+        'SELECT message_id, ordinal, type, call_id, time_created, time_updated, substr(data, 1, 8000) AS data',
+        'FROM (',
+        '  SELECT message_id, ordinal, type, call_id, time_created, time_updated, data',
+        '  FROM session_part',
+        `  WHERE session_id = '${safeSessionId}'`,
+        "    AND type IN ('reasoning', 'tool', 'text')",
+        '  ORDER BY time_created DESC, ordinal DESC',
+        `  LIMIT ${safeLimit}`,
+        ')',
+        'ORDER BY time_created ASC, ordinal ASC;',
+      ].join(' ');
+
+      let partRows = [];
+      try {
+        const pRes = await dbRunner(
+          bin,
+          ['-readonly', '-json', '-cmd', '.timeout 200', effectiveDbPath, partsSql],
+          { timeout: 1800, maxBuffer: 512 * 1024 }
+        );
+        const pOut = (typeof pRes === 'string' ? pRes : String(pRes?.stdout || '')).trim();
+        if (pOut) {
+          const parsedParts = JSON.parse(pOut);
+          if (Array.isArray(parsedParts)) partRows = parsedParts;
+        }
+      } catch {
+        if (cached && cached.value) return { ...cached.value, stale: true };
+        return { ok: false, error: 'stream_query_failed' };
+      }
+
+      const parsedItems = [];
+      for (const pRow of partRows) {
+        const item = parseStreamPart(pRow);
+        if (item) parsedItems.push(item);
+      }
+
+      const timeCreated = toNonNegInt(sessionRow.time_created);
+      const timeUpdated = toNonNegInt(sessionRow.time_updated);
+      const timeBusy = toNonNegInt(sessionRow.time_busy);
+      const timeIdle = toNonNegInt(sessionRow.time_idle);
+      const idleOutcome = sanitizeShortStr(sessionRow.idle_outcome, 32).toLowerCase();
+      const isActive =
+        timeBusy > 0 &&
+        (!timeIdle || timeIdle < timeBusy) &&
+        nowMs - Math.max(timeUpdated, timeBusy) <= STREAM_ACTIVE_WINDOW_MS;
+      const status = isActive
+        ? 'running'
+        : (idleOutcome && idleOutcome !== 'succeeded' && idleOutcome !== 'completed' ? 'failed' : 'done');
+      const dirKey = normalizeDirKey(sanitizeShortStr(sessionRow.directory, 240));
+      const repo = dirKey ? path.basename(dirKey) : '';
+      const cleanTitle = cleanStreamText(stripCidTag(sanitizeShortStr(sessionRow.title, 180)), 120, false);
+
+      const rawVal = {
+        ok: true,
+        session: {
+          id: safeSessionId,
+          title: cleanTitle || repo || 'OpenCode 任务',
+          model: formatTaskModel(sessionRow.model),
+          status,
+          timeCreated,
+          timeUpdated,
+          timeBusy,
+          timeIdle,
+        },
+        parsedItems,
+        fetchedAt: now(),
+      };
+      if (streamCache.size >= 32 && !streamCache.has(cacheKey)) {
+        const oldestKey = streamCache.keys().next().value;
+        if (oldestKey !== undefined) streamCache.delete(oldestKey);
+      }
+      streamCache.set(cacheKey, { fetchedAt: rawVal.fetchedAt, value: rawVal, inFlight: null });
+      return rawVal;
+    })().finally(() => {
+      const cur = streamCache.get(cacheKey);
+      if (cur && cur.inFlight === task) {
+        if (cur.value) cur.inFlight = null;
+        else streamCache.delete(cacheKey);
+      }
+    });
+
+    streamCache.set(cacheKey, {
+      fetchedAt: cached?.fetchedAt || 0,
+      value: cached?.value || null,
+      inFlight: task,
+    });
+    return task;
+  }
+
+  async function getSessionStream({
+    sessionId,
+    conversationId = '',
+    limit = 24,
+    translate = false,
+    translator = null,
+    translateMode = 'machine',
+    targetLang = 'zh-CN',
+  } = {}) {
+    const safeSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!SESSION_ID_RE.test(safeSessionId)) {
+      return { ok: false, error: 'invalid_session_id' };
+    }
+    const safeCid = sanitizeConversationId(conversationId);
+    const rawLimit = Number(limit);
+    const safeLimit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(40, Math.floor(rawLimit)))
+      : 24;
+
+    if (!shouldQuerySqlite || !effectiveDbPath) {
+      return { ok: false, error: 'session_not_found' };
+    }
+    let dbExists = false;
+    try {
+      dbExists = Boolean(existsSync(effectiveDbPath));
+    } catch {
+      dbExists = false;
+    }
+    if (!dbExists) {
+      return { ok: false, error: 'session_not_found' };
+    }
+
+    const raw = await fetchRawSessionStream(safeSessionId, safeCid, safeLimit);
+    if (!raw || !raw.ok) return raw;
+
+    const wantTranslate = Boolean(translate);
+    let itemsForResponse = raw.parsedItems;
+    let stillTranslatingItemKeys = null;
+    if (wantTranslate) {
+      const translated = await attachReasoningTranslations(raw.parsedItems, {
+        translator,
+        translateMode,
+        targetLang,
+      });
+      itemsForResponse = translated.items;
+      stillTranslatingItemKeys = translated.stillTranslatingItemKeys;
+    }
+
+    const maxBytes = wantTranslate ? STREAM_TRANSLATE_MAX_BYTES : STREAM_MAX_BYTES;
+    const bounded = boundStreamItems(itemsForResponse, maxBytes);
+    const translating = Boolean(
+      wantTranslate &&
+      stillTranslatingItemKeys &&
+      stillTranslatingItemKeys.size > 0 &&
+      bounded.items.some((it) => stillTranslatingItemKeys.has(it.key))
+    );
+
+    const out = {
+      ok: true,
+      session: raw.session,
+      items: bounded.items,
+      truncated: bounded.truncated,
+      fetchedAt: raw.fetchedAt,
+      translating,
+    };
+    if (raw.stale) out.stale = true;
+    return out;
+  }
+
   function resetCaches() {
     pgrepCache = { checkedAt: 0, running: false, inFlight: null };
     quotaCache = { fetchedAt: 0, value: null, inFlight: null };
     tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+    streamCache.clear();
+    translationCache.clear();
+    translationInFlight.clear();
+    translationEpoch += 1;
     untrackedStartedByCid.clear();
     dbPromotedByCid.clear();
   }
@@ -1159,6 +1928,7 @@ export function createOpenCodeStudioService({
     getStatus,
     setEnabled,
     setModel,
+    getSessionStream,
     checkPgrepRunning,
     fetchQuota,
     fetchDbTasks,
@@ -1177,7 +1947,7 @@ export async function handleOpenCodeStudioBinding(
   entry,
   payload,
   executionContextId,
-  { isTrustedHostContext, resolveTrustedBroadcastContextId, sendFireAndForgetEval, service } = {}
+  { isTrustedHostContext, resolveTrustedBroadcastContextId, sendFireAndForgetEval, service, translator } = {}
 ) {
   if (typeof isTrustedHostContext !== 'function' || typeof sendFireAndForgetEval !== 'function') {
     return;
@@ -1269,6 +2039,36 @@ export async function handleOpenCodeStudioBinding(
           ? { conversationId, selectedModel: setRes.selectedModel }
           : { selectedModel: setRes.selectedModel };
         result = await svc.getStatus({ conversationId });
+      }
+    } else if (action === 'get-session-stream') {
+      if (actionPayload.translate) {
+        let resolvedTranslator = translator || null;
+        if (!resolvedTranslator && typeof rpc?.channelOrchestrator?.services?.ensureThoughtService === 'function') {
+          try {
+            resolvedTranslator = (await rpc.channelOrchestrator.services.ensureThoughtService()) || null;
+          } catch {
+            resolvedTranslator = null;
+          }
+        }
+        if (!checkCtx()) return;
+        const translateMode =
+          String(readableCfg?.thoughtTranslate || '').trim().toLowerCase() === 'ai' ? 'ai' : 'machine';
+        const targetLang = String(readableCfg?.language || 'zh-CN').trim() || 'zh-CN';
+        result = await svc.getSessionStream({
+          sessionId: actionPayload.sessionId,
+          conversationId,
+          limit: actionPayload.limit,
+          translate: true,
+          translator: resolvedTranslator,
+          translateMode,
+          targetLang,
+        });
+      } else {
+        result = await svc.getSessionStream({
+          sessionId: actionPayload.sessionId,
+          conversationId,
+          limit: actionPayload.limit,
+        });
       }
     }
   } catch (err) {

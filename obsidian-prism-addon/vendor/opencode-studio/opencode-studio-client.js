@@ -7,6 +7,7 @@
   var BINDING_NAME = '__agPrismOpenCodeStudioRpc';
   var STYLE_ID = 'ag-prism-opencode-studio-css';
   var ROOT_ID = 'ag-prism-oc-studio';
+  var STREAM_ID = 'ag-prism-oc-stream';
   var POLL_MS = 1500;
   var RPC_TIMEOUT_MS = 6000;
   var PRIMARY_COMPOSER_SEL = '[data-testid="agent-input-box"] .surface-composer-card, .surface-composer-card';
@@ -30,7 +31,10 @@
   var clrI = function (id) { try { if (id) clearInterval(id); } catch {} };
 
   var R = '#' + ROOT_ID;
-  var LT = ':is(html[data-ag-cs-theme="light"],html[data-theme="light"],body.vscode-light) ' + R;
+  var SR = '#' + STREAM_ID;
+  var LT_PFX = ':is(html[data-ag-cs-theme="light"],html[data-theme="light"],body.vscode-light) ';
+  var LT = LT_PFX + R;
+  var SLT = LT_PFX + SR;
   var CSS_TEXT = [
     '@keyframes agOcAgyFloatRest{0%,100%{transform:translateY(4px) rotate(0deg)}50%{transform:translateY(1px) rotate(-0.5deg)}}',
     '@keyframes agOcAgyFloatWork{0%,100%{transform:translateY(-3px) rotate(-1.4deg)}50%{transform:translateY(-8px) rotate(1.4deg)}}',
@@ -201,6 +205,35 @@
     R + ' .stream-fwd{stroke-dasharray:5 4;animation:agOcStreamFwd 0.85s linear infinite}',
     R + ' .stream-rev{stroke-dasharray:5 4;animation:agOcStreamRev 0.85s linear infinite}',
     R + ' .prism-hover{transform-box:fill-box;transform-origin:center;animation:agOcPrismHover 1.6s ease-in-out infinite}',
+    R + ' .oc-st-rk{padding:0 5px;border-radius:999px;font-size:10px;background:#818cf829;color:#a5b4fc}',
+    LT + ' .oc-st-rk{background:#6366f11f;color:#4f46e5}',
+    (
+      '~,~ *{box-sizing:border-box}' +
+      '~{--ln:#94a3b826;--hv:#94a3b82e;--it:#ffffff09;--pr:#02060e94;--pc:#cbd5e1;--m:#94a3b8;--cy:#67e8f9;--gn:#6ee7b7;--rd:#fca5a5;--in:#c7d2fe;--am:#fde68a;position:fixed;z-index:41;display:none;flex-direction:column;contain:layout style;border-radius:14px;background:#0d1019e0;border:1px solid #94a3b833;backdrop-filter:blur(18px);box-shadow:0 12px 34px #0007;font:11.5px/1.42 system-ui,-apple-system,"PingFang SC",sans-serif;color:#e4e4e7;overflow:hidden;pointer-events:auto}' +
+      '@{--ln:#0f172a18;--hv:#0f172a14;--it:#0f172a09;--pr:#0f172a0f;--pc:#1e293b;--m:#475569;--cy:#0e7490;--gn:#047857;--rd:#b91c1c;--in:#4338ca;--am:#b45309;background:#fffffff0;border-color:#0f172a24;color:#0f172a;box-shadow:0 10px 28px #0f172a24}' +
+      '~[data-paused="1"] *{animation-play-state:paused!important}' +
+      '~ .oc-mono{font-family:ui-monospace,Menlo,monospace}~ .oc-muted{color:var(--m)}' +
+      '~ .oc-led{width:6px;height:6px;border-radius:9px;display:inline-block}~ .oc-led-pulse{animation:agOcLedPulse 1.5s ease-in-out infinite}' +
+      '~ .oc-led,~ .s-bg,~ .s-ac,~ .s-tg,~ .s-st{flex-shrink:0}' +
+      '~ .s-hd,~ .s-hl,~ .s-sm,~ .s-ac{display:flex;align-items:center}' +
+      '~ .s-hl,~ .s-sm,~ .s-tk,~ .s-tt{flex:1;min-width:0}' +
+      '~ .s-tl,~ .s-tk,~ .s-tbt,~ .s-tt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+      '~ .s-hd{justify-content:space-between;gap:8px;padding:6px 10px;border-bottom:1px solid var(--ln);cursor:pointer;user-select:none;min-height:32px}~.is-col .s-hd{border-bottom-color:transparent}' +
+      '~ .s-hl,~ .s-sm{gap:6px}~ .s-tl{font-weight:600;max-width:44%}~ .s-tk{font-size:11px}' +
+      '~ .s-bg{padding:1px 6px;border-radius:9px;font-size:10px;font-weight:600;background:#22d3ee24;color:var(--cy)}~ .s-bg.is-done{background:#34d39926;color:var(--gn)}~ .s-bg.is-err{background:#f871712b;color:var(--rd)}' +
+      '~ .s-ac{gap:3px}~ .s-b{width:22px;height:20px;border-radius:6px;border:0;background:0;color:inherit;opacity:.72;cursor:pointer;font-size:12px;display:inline-flex;align-items:center;justify-content:center;padding:0}~ .s-b:hover,~ .s-b.is-on{opacity:1;background:var(--hv)}' +
+      '~ .s-tbs{display:none;align-items:center;gap:4px;padding:4px 10px;border-bottom:1px solid var(--ln);overflow-x:auto;scrollbar-width:none}' +
+      '~ .s-tb{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:9px;border:1px solid var(--hv);background:0;color:inherit;font:10.5px inherit;cursor:pointer;white-space:nowrap;max-width:160px;opacity:.74}~ .s-tb.is-on{opacity:1;border-color:#22d3ee80;background:#22d3ee20;color:var(--cy);font-weight:600}' +
+      '~ .s-bd{display:flex;flex-direction:column;gap:6px;padding:8px 10px;overflow-y:auto;overscroll-behavior:contain;user-select:text}~.is-col .s-tbs,~.is-col .s-bd{display:none!important}' +
+      '~ .s-em{padding:12px 4px;text-align:center;font-size:11px;opacity:.72}' +
+      '~ .s-it{border-radius:9px;padding:6px 8px;background:var(--it);border-left:2.5px solid #94a3b861}~ .s-it.kr{border-left-color:#818cf8;background:#6366f114}' +
+      '~ .s-it.ke{border-left-color:#34d399}~ .s-it.kd{border-left-color:#22d3ee}~ .s-it.kt{border-left-color:#fbbf24}~ .s-it.kl{border-left-color:#38bdf8}~ .s-it.kx{border-left-color:#f87171;background:#ef444414}' +
+      '~ .s-sm{cursor:pointer;list-style:none;user-select:none}~ .s-sm::-webkit-details-marker{display:none}' +
+      '~ .s-tg{padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;background:var(--hv);color:var(--pc)}~ .kr .s-tg{background:#818cf830;color:var(--in)}~ .ke .s-tg{background:#34d3992b;color:var(--gn)}~ .kd .s-tg{background:#22d3ee2b;color:var(--cy)}~ .kt .s-tg{background:#fbbf242b;color:var(--am)}~ .kx .s-tg{background:#f8717133;color:var(--rd)}' +
+      '~ .s-tt{font-weight:500}~ .s-st{font-size:10.5px;opacity:.85}' +
+      '~ .s-tx{margin-top:4px;white-space:pre-wrap;word-break:break-word;font-size:11.2px;opacity:.92;max-height:240px;overflow-y:auto}' +
+      '~ .s-pr{margin:5px 0 0;padding:5px 7px;border-radius:6px;background:var(--pr);font-size:10.5px;line-height:1.38;white-space:pre-wrap;word-break:break-all;max-height:150px;overflow:auto;color:var(--pc)}~ .s-ou{border-top:1px dashed var(--hv);color:var(--m)}~ .kx .s-ou{color:var(--rd)}'
+    ).replace(/~/g, SR).replace(/@/g, SLT),
   ].join('\n');
 
   var WIDGET_HTML = [
@@ -464,6 +497,8 @@
     '</div>',
   ].join('');
 
+  var STREAM_HTML = '<div data-s="h" class="s-hd"><div class="s-hl"><span data-s="l" class="oc-led" style="background:#22d3ee"></span><span data-s="t" class="s-tl">OpenCode Live</span><span data-s="g" class="s-bg">实时</span><span data-s="k" class="s-tk oc-muted"></span></div><div class="s-ac"><button type="button" class="s-b is-on" data-s="tr" title="切换思考中/英翻译">译</button><button type="button" data-s="c" class="s-b" title="折叠">▾</button><button type="button" data-s="e" class="s-b" title="放大">⤢</button><button type="button" data-s="x" class="s-b" title="隐藏">×</button></div></div><div data-s="w" class="s-tbs"></div><div data-s="b" class="s-bd"></div>';
+
   function createBridge(win) {
     var seq = 0, disposed = false, pending = new Map();
     var resolve = function (id, res) {
@@ -587,6 +622,7 @@
     var active = false;
     var styleEl = null;
     var rootEl = null;
+    var streamEl = null;
     var els = {};
     var pollTimer = 0;
     var elapsedTimer = 0;
@@ -607,6 +643,13 @@
     var lastCompRect = null;
     var lastPos = { vis: false, left: -1, bottom: -1, robotW: -1 };
     var lastRobotSig = '';
+    var stHead = null, stLed = null, stTitle = null, stBadge = null, stTicker = null;
+    var stBtnTr = null, stBtnCol = null, stBtnExp = null, stBtnCls = null, stTabs = null, stBody = null;
+    var stPosV = false, stPosL = -1, stPosW = -1, stPosB = -1, stPosH = -1;
+    var stMode = 'normal', stSel = '', stPin = '', stPinMeta = null, stFetched = '';
+    var stWasAct = false, stLoad = false, stErr = '', stData = null, stInFlt = false, stInFltId = '';
+    var stFetchAt = 0, stBodySig = '', stTabsSig = '', stTr = true, stTrTimer = 0, stTrTries = 0;
+    var stDism = Object.create(null), stOpen = Object.create(null);
     var convCache = new Map();
     var activeCompEl = null;
     var reqEpoch = 0;
@@ -787,6 +830,7 @@
       fallbackStartedAt = 0;
       lastLiveFeedSig = '';
       lastTasksPaneSig = '';
+      resetStreamState();
       render();
       return true;
     }
@@ -865,6 +909,7 @@
       lastCompRect = null;
       lastPos.vis = false;
       setDisp(rootEl, 'none');
+      hideStreamEl();
       state.visible = false;
       if (wasVis || lastReportedGeom !== '0') scheduleTerrainNotify(false);
     }
@@ -963,6 +1008,7 @@
       if (state.popoverOpen) positionPopover();
       var prevFeedSig = lastLiveFeedSig;
       renderLiveFeed();
+      syncStream(false);
       if (posChanged || compWChanged || prevFeedSig !== lastLiveFeedSig) {
         scheduleTerrainNotify(false);
       }
@@ -1198,12 +1244,18 @@
 
     function appendTaskRow(parent, item, idx, bucket, nowTs) {
       var key = taskRowKey(item, idx, bucket);
-      var isOpen = state.expandedTaskId === key;
+      var canStream = isDbTask(item);
+      var isOpen = !canStream && state.expandedTaskId === key;
       var row = doc.createElement('button');
       row.type = 'button';
       row.className = isOpen ? 'oc-task-row is-open' : 'oc-task-row';
+      if (canStream) row.title = '点击在浮窗查看思维与代码流';
       row.addEventListener('click', function (ev) {
         if (ev && isFn(ev.stopPropagation)) ev.stopPropagation();
+        if (canStream) {
+          openStreamForTask(item);
+          return;
+        }
         state.expandedTaskId = state.expandedTaskId === key ? '' : key;
         renderTasksPane();
       });
@@ -1277,6 +1329,12 @@
           relEl.textContent = rel;
           meta.appendChild(relEl);
         }
+      }
+      if (canStream) {
+        var sTag = doc.createElement('span');
+        sTag.className = 'oc-st-rk';
+        sTag.textContent = bucket === 'recent' ? '回放 ↗' : '实时流 ↗';
+        meta.appendChild(sTag);
       }
       if (meta.firstChild) row.appendChild(meta);
 
@@ -1368,6 +1426,223 @@
       }
 
       pane.scrollTop = prevScroll;
+    }
+
+    function stopEv(ev) { if (ev && isFn(ev.stopPropagation)) ev.stopPropagation(); }
+    function mk(tag, cls, txt, p) {
+      var e = doc.createElement(tag);
+      if (cls) e.className = cls;
+      if (txt != null) e.textContent = txt;
+      if (p) p.appendChild(e);
+      return e;
+    }
+    function isDbTask(it) {
+      return Boolean(it && typeof it.id === 'string' && it.id.length >= 4 && !it.id.startsWith('state:') && !it.id.startsWith('job:'));
+    }
+    function getActiveDbTasks() {
+      var a = (state.tasks && state.tasks.active) || [];
+      return a.filter(isDbTask);
+    }
+    function clrTr() { clrT(stTrTimer); stTrTimer = stTrTries = 0; }
+    function hideStreamEl() {
+      clrTr();
+      stPosV = false;
+      setDisp(streamEl, 'none');
+    }
+    function resetStreamState() {
+      stSel = stPin = stFetched = stErr = stInFltId = stBodySig = stTabsSig = '';
+      stPinMeta = stData = null;
+      stWasAct = stLoad = stInFlt = false;
+      stFetchAt = 0;
+      stDism = Object.create(null);
+      stOpen = Object.create(null);
+      hideStreamEl();
+    }
+    function resolveStreamTarget() {
+      var adb = getActiveDbTasks(), i;
+      if (!adb.length) {
+        stDism = Object.create(null);
+      } else {
+        var aset = Object.create(null), hasNew = false, dk = Object.keys(stDism);
+        for (i = 0; i < adb.length; i++) { aset[adb[i].id] = 1; if (!stDism[adb[i].id]) hasNew = true; }
+        for (i = 0; i < dk.length; i++) if (!aset[dk[i]]) delete stDism[dk[i]];
+        if (hasNew && dk.length) {
+          stDism = Object.create(null);
+          for (i = 0; i < adb.length; i++) if (dk.indexOf(adb[i].id) < 0) { stSel = adb[i].id; break; }
+        }
+      }
+      if (stPin) {
+        for (i = 0; i < adb.length; i++) if (adb[i].id === stPin) return { id: stPin, active: true, task: adb[i], adb: adb };
+        var rec = (state.tasks && state.tasks.recent) || [];
+        for (i = 0; i < rec.length; i++) if (rec[i] && rec[i].id === stPin) return { id: stPin, active: false, task: rec[i], adb: adb };
+        return { id: stPin, active: false, task: stPinMeta, adb: adb };
+      }
+      if (!adb.length) return null;
+      var ch = adb.find(function (x) { return x.id === stSel; }) || adb[0];
+      if (stDism[ch.id]) return null;
+      stSel = ch.id;
+      return { id: ch.id, active: true, task: ch, adb: adb };
+    }
+    function positionStream(tgt) {
+      if (destroyed || !streamEl) return;
+      var t = tgt !== undefined ? tgt : (state.visible ? resolveStreamTarget() : null);
+      if (!t || !lastCompRect) { hideStreamEl(); return; }
+      var vw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || 1200;
+      var vh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || 800;
+      var w = Math.max(260, Math.min(Math.round(lastCompRect.width - 16), vw - 16));
+      var l = Math.max(8, Math.min(Math.round(lastCompRect.left + 8), vw - w - 8));
+      var sh = 0;
+      try { var sr = els.stageRow && els.stageRow.getBoundingClientRect(); if (sr && sr.height > 0) sh = sr.height; } catch {}
+      var b = Math.max(10, lastPos.bottom + Math.round(sh || (lastRobotW * 0.42 + 6)) + 8);
+      if (vh - b - 56 < 48) b = Math.max(10, vh - 104);
+      var av = Math.max(48, vh - b - 56) - (t.adb.length >= 2 ? 64 : 36);
+      var mh = stMode === 'collapsed' ? 0 : (stMode === 'expanded' ? Math.max(96, Math.min(Math.round(vh * 0.58), av)) : Math.max(64, Math.min(210, av)));
+      if (stPosL !== l) { setStyle(streamEl, 'left', l + 'px'); stPosL = l; }
+      if (stPosW !== w) { setStyle(streamEl, 'width', w + 'px'); stPosW = w; }
+      if (stPosB !== b) { setStyle(streamEl, 'bottom', b + 'px'); stPosB = b; }
+      if (stBody && stPosH !== mh) { setStyle(stBody, 'maxHeight', mh > 0 ? mh + 'px' : ''); stPosH = mh; }
+      if (!stPosV) { setDisp(streamEl, 'flex'); stPosV = true; }
+    }
+    function firstLine(s) {
+      s = typeof s === 'string' ? s.trim() : '';
+      var n = s.indexOf('\n');
+      if (n > 0) s = s.slice(0, n).trim();
+      return s.length > 90 ? s.slice(0, 89) + '…' : s;
+    }
+    function renderStream(t) {
+      if (destroyed || !streamEl || !t) return;
+      var col = stMode === 'collapsed', exp = stMode === 'expanded';
+      setCls(streamEl, col ? 'is-col' : '');
+      setCls(stBtnTr, stTr ? 's-b is-on' : 's-b');
+      setText(stBtnCol, col ? '▸' : '▾');
+      setText(stBtnExp, exp ? '⤡' : '⤢');
+      setCls(stBtnExp, exp ? 's-b is-on' : 's-b');
+      var okD = stData && stFetched === t.id ? stData : null;
+      var sess = okD && okD.session, items = (okD && Array.isArray(okD.items)) ? okD.items : [], tk = t.task || {};
+      var live = Boolean(t.active && (!sess || sess.active !== false));
+      var err = !live && ((sess && sess.idleOutcome === 'error') || tk.status === 'failed');
+      var tr = !!(stTr && okD && okD.translating);
+      setText(stTitle, (sess && sess.title) || tk.title || tk.repo || t.id);
+      var dot = live ? phaseDotInfo(tk.phaseKind || 'tool') : { color: err ? '#f87171' : '#34d399', pulse: false };
+      setCls(stLed, dot.pulse ? 'oc-led oc-led-pulse' : 'oc-led');
+      setStyle(stLed, 'background', dot.color);
+      setText(stBadge, live ? ((tk.phase || '实时') + (tr ? '·译中' : '')) : (err ? '异常' : (tr ? '翻译中…' : '回放')));
+      setCls(stBadge, live ? 's-bg' : (err ? 's-bg is-err' : 's-bg is-done'));
+      var tkr = '';
+      if (col) {
+        if (items.length) {
+          var l = items[items.length - 1];
+          tkr = l.type === 'reasoning' ? ('思考 · ' + ((stTr && l.titleZh) || l.title || firstLine((stTr && l.bodyZh) || l.body))) : (l.type === 'tool' ? ((l.phase || l.toolName || '工具') + (l.target ? ' · ' + l.target : '')) : ('输出 · ' + firstLine(l.body)));
+        } else tkr = stLoad ? '正在读取实时流…' : (stErr ? '读取失败' : (tk.detail || tk.phase || ''));
+      }
+      setText(stTicker, tkr);
+      var adb = t.adb, ts = adb.length >= 2 ? adb.map(function (a) { return a.id + (a.id === t.id ? 1 : 0) + (a.title || a.repo || ''); }).join('|') : '';
+      if (ts !== stTabsSig && stTabs) {
+        stTabsSig = ts;
+        stTabs.textContent = '';
+        setDisp(stTabs, adb.length >= 2 ? 'flex' : 'none');
+        if (adb.length >= 2) adb.forEach(function (a) {
+          var b = mk('button', a.id === t.id ? 's-tb is-on' : 's-tb', null, stTabs);
+          b.type = 'button';
+          var d = phaseDotInfo(a.phaseKind || 'tool');
+          mk('span', d.pulse ? 'oc-led oc-led-pulse' : 'oc-led', null, b).style.background = d.color;
+          mk('span', 's-tbt', a.title || a.repo || a.id.slice(0, 10), b);
+          b.addEventListener('click', function (ev) {
+            stopEv(ev);
+            stPin = ''; stPinMeta = null; stSel = a.id; stBodySig = '';
+            syncStream(true);
+          });
+        });
+      }
+      positionStream(t);
+      if (col || !stBody) return;
+      var sig = [t.id, stLoad ? 1 : 0, stErr, stTr ? 1 : 0, tr ? 1 : 0, items.length].concat(items.map(function (x, i) {
+        var xb = x.body || '', xo = x.outputPreview || '';
+        return (x.key || i) + x.type + (x.status || '') + (x.target || '') + xb.length + xb.slice(-12) + xo.length + (x.updatedAt || 0) + ':' + ((x.titleZh || '').length + (x.bodyZh || '').length);
+      })).join('~');
+      if (sig === stBodySig) return;
+      var nearB = !stBodySig || (stBody.scrollHeight - stBody.scrollTop - stBody.clientHeight) <= 36, prevT = stBody.scrollTop || 0;
+      stBodySig = sig;
+      stBody.textContent = '';
+      if (!items.length) {
+        mk('div', 's-em oc-muted', stLoad ? '正在读取实时流…' : (stErr ? '读取失败: ' + stErr : '暂无思维或工具输出'), stBody);
+        return;
+      }
+      var lastR = -1;
+      for (var ri = items.length - 1; ri >= 0; ri--) if (items[ri].type === 'reasoning') { lastR = ri; break; }
+      items.forEach(function (it, idx) {
+        var k = it.type === 'reasoning' ? 'kr' : (it.type === 'text' ? '' : (it.status === 'error' ? 'kx' : (it.phaseKind === 'edit' ? 'ke' : (it.phaseKind === 'read' ? 'kd' : (it.phaseKind === 'test' ? 'kt' : 'kl')))));
+        var card = mk('div', k ? 's-it ' + k : 's-it', null, stBody), ik = t.id + ':' + (it.key || idx);
+        if (it.type === 'reasoning') {
+          var d = mk('details', null, null, card);
+          d.open = stOpen[ik] !== undefined ? Boolean(stOpen[ik]) : idx === lastR;
+          d.addEventListener('toggle', function () { stOpen[ik] = d.open; });
+          var sm = mk('summary', 's-sm', null, d), rb = (stTr && it.bodyZh) || it.body;
+          mk('span', 's-tg', '思考', sm);
+          mk('span', 's-tt', (stTr && it.titleZh) || it.title || firstLine(rb) || '推理中…', sm);
+          if (rb) mk('div', 's-tx', rb, d);
+        } else if (it.type === 'tool') {
+          var hc = Boolean(it.body || it.outputPreview), c = hc ? mk('details', null, null, card) : card;
+          if (hc) {
+            c.open = stOpen[ik] !== undefined ? Boolean(stOpen[ik]) : (it.status === 'running' || it.status === 'error');
+            c.addEventListener('toggle', function () { stOpen[ik] = c.open; });
+          }
+          var row = mk(hc ? 'summary' : 'div', 's-sm', null, c);
+          mk('span', 's-tg', it.phase || it.toolName || '工具', row);
+          mk('span', 's-tt oc-mono', it.target || it.toolName || '', row);
+          var sEl = mk('span', 's-st', it.status === 'error' ? '✗' : (it.status === 'running' ? '●' : '✓'), row);
+          sEl.style.color = it.status === 'error' ? '#f87171' : (it.status === 'running' ? '#22d3ee' : '#34d399');
+          if (it.body) mk('pre', 's-pr oc-mono', it.body, c);
+          if (it.outputPreview) mk('pre', 's-pr s-ou oc-mono', it.outputPreview, c);
+        } else {
+          mk('span', 's-tg', '摘要', mk('div', 's-sm', null, card));
+          if (it.body) mk('div', 's-tx', it.body, card);
+        }
+      });
+      stBody.scrollTop = nearB ? stBody.scrollHeight : prevT;
+    }
+    function fetchSessionStream(sid) {
+      if (destroyed || !active || doc.hidden || !sid || (stInFlt && stInFltId === sid)) return;
+      clrT(stTrTimer); stTrTimer = 0;
+      stInFlt = true; stInFltId = sid; stFetchAt = Date.now();
+      if (stFetched !== sid) { stTrTries = 0; stLoad = true; stErr = ''; stBodySig = ''; }
+      var ep = reqEpoch;
+      var done = function (res) {
+        if (ep !== reqEpoch || destroyed || !active) return;
+        stInFlt = false; stInFltId = '';
+        var cur = resolveStreamTarget();
+        if (!cur || cur.id !== sid) return;
+        stFetched = sid; stLoad = false;
+        if (res && res.ok) { stData = res; stErr = ''; } else { stErr = (res && res.error) || 'rpc_error'; }
+        renderStream(cur);
+        var okTr = !!(res && res.ok && stTr && res.translating);
+        if (okTr && !cur.active && !doc.hidden && stTrTries < 24) {
+          stTrTries++;
+          stTrTimer = setT(function () { stTrTimer = 0; fetchSessionStream(sid); }, 1200);
+        } else if (!okTr || cur.active) clrTr();
+      };
+      callBridge('get-session-stream', { sessionId: sid, conversationId: state.conversationId, limit: 24, translate: stTr }).then(done, function () { done(null); });
+    }
+    function syncStream(force) {
+      if (destroyed || !streamEl) return;
+      var t = state.visible ? resolveStreamTarget() : null;
+      if (!t) { hideStreamEl(); return; }
+      var sw = stFetched !== t.id, fin = !sw && stWasAct && !t.active;
+      stWasAct = t.active;
+      if (sw) { clrTr(); stLoad = true; stErr = ''; stBodySig = ''; }
+      renderStream(t);
+      if (!doc.hidden && active && (sw || fin || (t.active && (force || Date.now() - stFetchAt >= 1350)))) {
+        fetchSessionStream(t.id);
+      }
+    }
+    function openStreamForTask(it) {
+      if (!isDbTask(it)) return;
+      if (stErr) stFetched = '';
+      stPin = it.id; stPinMeta = it; stDism = Object.create(null);
+      if (stMode === 'collapsed') stMode = 'normal';
+      state.popoverOpen = false;
+      render();
+      syncStream(true);
     }
 
     function render() {
@@ -1562,6 +1837,7 @@
       }
 
       syncElapsedTimer();
+      syncStream(false);
       if (prevFeedSig !== lastLiveFeedSig) {
         scheduleTerrainNotify(false);
       }
@@ -1778,9 +2054,11 @@
       if (destroyed || !active || !rootEl) return;
       if (doc.hidden) {
         rootEl.setAttribute('data-paused', '1');
+        if (streamEl) streamEl.setAttribute('data-paused', '1');
         stopPolling();
       } else {
         rootEl.removeAttribute('data-paused');
+        if (streamEl) streamEl.removeAttribute('data-paused');
         measureAndPosition();
         pollStatus();
         startPolling();
@@ -1805,7 +2083,17 @@
       if (doc.hidden) rootEl.setAttribute('data-paused', '1');
       (doc.body || doc.documentElement).appendChild(rootEl);
 
+      var prevStream = doc.getElementById(STREAM_ID);
+      if (prevStream) prevStream.remove();
+      streamEl = doc.createElement('div');
+      streamEl.id = STREAM_ID;
+      streamEl.setAttribute('data-ag-prism-oc-stream', '1');
+      streamEl.innerHTML = STREAM_HTML;
+      if (doc.hidden) streamEl.setAttribute('data-paused', '1');
+      (doc.body || doc.documentElement).appendChild(streamEl);
+
       var q = function (name) { return rootEl.querySelector('[data-oc-el="' + name + '"]'); };
+      var qs = function (name) { return streamEl.querySelector('[data-s="' + name + '"]'); };
       els = {
         stageRow: rootEl.querySelector('.oc-stage-row'),
         popover: q('popover'),
@@ -1861,6 +2149,8 @@
         ocArmL: q('oc-arm-l'),
         ocArmR: q('oc-arm-r'),
       };
+      stHead = qs('h'); stLed = qs('l'); stTitle = qs('t'); stBadge = qs('g'); stTicker = qs('k');
+      stBtnTr = qs('tr'); stBtnCol = qs('c'); stBtnExp = qs('e'); stBtnCls = qs('x'); stTabs = qs('w'); stBody = qs('b');
 
       var onTabTasks = function (ev) { if (ev && isFn(ev.stopPropagation)) ev.stopPropagation(); openPopoverTab('tasks'); };
       var onTabConfig = function (ev) { if (ev && isFn(ev.stopPropagation)) ev.stopPropagation(); openPopoverTab('config'); };
@@ -1871,7 +2161,32 @@
       els.robotWrap.addEventListener('click', onRobotClick);
       els.tabTasks.addEventListener('click', onTabTasks);
       els.tabConfig.addEventListener('click', onTabConfig);
+      var onStTr = function (ev) {
+        stopEv(ev); stTr = !stTr; stBodySig = ''; clrTr();
+        setCls(stBtnTr, stTr ? 's-b is-on' : 's-b');
+        var cur = resolveStreamTarget();
+        if (cur) { renderStream(cur); if (stTr) fetchSessionStream(cur.id); }
+      };
+      var onStCol = function (ev) { stopEv(ev); stMode = stMode === 'collapsed' ? 'normal' : 'collapsed'; stPosH = -1; syncStream(false); };
+      var onStExp = function (ev) { stopEv(ev); stMode = stMode === 'expanded' ? 'normal' : 'expanded'; stPosH = -1; syncStream(false); };
+      var onStCls = function (ev) {
+        stopEv(ev);
+        var cur = resolveStreamTarget();
+        stPin = ''; stPinMeta = null;
+        if (cur && cur.adb) cur.adb.forEach(function (a) { stDism[a.id] = 1; });
+        hideStreamEl();
+      };
+      stHead.addEventListener('click', onStCol);
+      stBtnTr.addEventListener('click', onStTr);
+      stBtnCol.addEventListener('click', onStCol);
+      stBtnExp.addEventListener('click', onStExp);
+      stBtnCls.addEventListener('click', onStCls);
       cleanups.push(function () {
+        try { stHead && stHead.removeEventListener('click', onStCol); } catch {}
+        try { stBtnTr && stBtnTr.removeEventListener('click', onStTr); } catch {}
+        try { stBtnCol && stBtnCol.removeEventListener('click', onStCol); } catch {}
+        try { stBtnExp && stBtnExp.removeEventListener('click', onStExp); } catch {}
+        try { stBtnCls && stBtnCls.removeEventListener('click', onStCls); } catch {}
         try { els.switchBtn && els.switchBtn.removeEventListener('click', onSwitchClick); } catch {}
         try { els.pillBtn && els.pillBtn.removeEventListener('click', onPillModelClick); } catch {}
         try { els.pillTasksBtn && els.pillTasksBtn.removeEventListener('click', onPillTasksClick); } catch {}
@@ -1924,13 +2239,17 @@
       }
       observedEls.clear();
       if (rootEl) { try { rootEl.remove(); } catch {} rootEl = null; }
+      if (streamEl) { try { streamEl.remove(); } catch {} streamEl = null; }
       if (styleEl) { try { styleEl.remove(); } catch {} styleEl = null; }
       els = {};
+      stHead = stLed = stTitle = stBadge = stTicker = stBtnTr = stBtnCol = stBtnExp = stBtnCls = stTabs = stBody = null;
       lastLiveFeedSig = '';
       lastTasksPaneSig = '';
       lastStripMaxW = 0;
       lastCompRect = null;
       lastPos = { vis: false, left: -1, bottom: -1, robotW: -1 };
+      stPosV = false; stPosL = stPosW = stPosB = stPosH = -1;
+      resetStreamState();
       lastRobotSig = '';
       state.visible = false;
       state.popoverOpen = false;

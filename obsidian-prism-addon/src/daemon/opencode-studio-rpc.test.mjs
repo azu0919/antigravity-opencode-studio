@@ -13,6 +13,7 @@ import {
   readOpenCodeState,
   parseOpenCodeStatsJson,
   parseLatestPartActivity,
+  parseStreamPart,
   mergeOpenCodeTasks,
   createOpenCodeStudioService,
   handleOpenCodeStudioBinding,
@@ -959,5 +960,782 @@ test('getStatus({ fast: true }) returns cached quota and tasks immediately while
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseStreamPart extracts reasoning headings, filters empty signature-only parts, parses tools, and redacts secrets', () => {
+  // Reasoning with **Heading** + multiline body + secret redaction
+  const rPart = parseStreamPart({
+    message_id: 'msg_1',
+    ordinal: 0,
+    type: 'reasoning',
+    call_id: null,
+    time_created: 1000,
+    time_updated: 1200,
+    data: JSON.stringify({
+      type: 'reasoning',
+      text: '**Inspecting auth token**\n\nFound key sk-secret1234567890 in config.\nNext step: verify handler.',
+      native: { interactionSignature: 'sig_abc' },
+    }),
+  });
+  assert.equal(rPart.type, 'reasoning');
+  assert.equal(rPart.key, 'msg_1:0');
+  assert.equal(rPart.title, 'Inspecting auth token');
+  assert.match(rPart.body, /\*\*\*REDACTED\*\*\*/);
+  assert.doesNotMatch(rPart.body, /sk-secret1234567890/);
+  assert.match(rPart.body, /Next step: verify handler\./);
+
+  // Empty / signature-only reasoning is dropped
+  const emptyR = parseStreamPart({
+    message_id: 'msg_1',
+    ordinal: 1,
+    type: 'reasoning',
+    data: JSON.stringify({ type: 'reasoning', text: '   \n  ', native: { interactionSignature: 'sig_only' } }),
+  });
+  assert.equal(emptyR, null);
+
+  // Tool: edit with oldString/newString + completed output
+  const editPart = parseStreamPart({
+    message_id: 'msg_2',
+    ordinal: 0,
+    type: 'tool',
+    call_id: 'call_edit_1',
+    time_created: 2000,
+    time_updated: 2200,
+    data: JSON.stringify({
+      type: 'tool',
+      name: 'edit',
+      state: {
+        status: 'completed',
+        input: { path: 'src/app.js', oldString: 'const a = 1;', newString: 'const a = 2;' },
+        output: 'Updated src/app.js successfully',
+      },
+    }),
+  });
+  assert.equal(editPart.type, 'tool');
+  assert.equal(editPart.phaseKind, 'edit');
+  assert.equal(editPart.status, 'completed');
+  assert.equal(editPart.target, 'src/app.js');
+  assert.match(editPart.body, /- const a = 1;/);
+  assert.match(editPart.body, /\+ const a = 2;/);
+  assert.match(editPart.outputPreview, /Updated src\/app\.js/);
+
+  // Tool: bash with error + Bearer token redaction
+  const bashErr = parseStreamPart({
+    message_id: 'msg_2',
+    ordinal: 1,
+    type: 'tool',
+    call_id: 'call_bash_1',
+    time_created: 2300,
+    time_updated: 2500,
+    data: JSON.stringify({
+      type: 'tool',
+      name: 'bash',
+      state: {
+        status: 'error',
+        input: { command: 'curl -H "Authorization: Bearer super_secret_token_999" https://api.example.com' },
+        error: 'Exit 1: token ghp_secretTokenValue123456 rejected',
+      },
+    }),
+  });
+  assert.equal(bashErr.phaseKind, 'test');
+  assert.equal(bashErr.status, 'error');
+  assert.doesNotMatch(bashErr.target, /super_secret_token_999/);
+  assert.doesNotMatch(bashErr.body, /super_secret_token_999/);
+  assert.doesNotMatch(bashErr.outputPreview, /ghp_secretTokenValue123456/);
+  assert.match(bashErr.outputPreview, /\*\*\*REDACTED\*\*\*/);
+
+  // Text summary with secret redaction
+  const txtPart = parseStreamPart({
+    message_id: 'msg_3',
+    ordinal: 0,
+    type: 'text',
+    time_created: 3000,
+    time_updated: 3100,
+    data: JSON.stringify({ type: 'text', text: 'Summary done with https://user:pass123@example.com/hook' }),
+  });
+  assert.equal(txtPart.type, 'text');
+  assert.doesNotMatch(txtPart.body, /pass123/);
+  assert.match(txtPart.body, /https:\/\/\*\*\*@example\.com\/hook/);
+});
+
+test('getSessionStream validates sessionId, enforces per-conversation isolation, orders chronologically, and caches briefly', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  fs.writeFileSync(fakeDb, '');
+  let clock = 1_750_000_000_000;
+  let sqliteCalls = 0;
+
+  try {
+    const sessionsById = {
+      ses_alpha_1: {
+        id: 'ses_alpha_1',
+        title: '[cid:conv_aaa] Build stream card',
+        directory: '/tmp/repo-a',
+        model: 'google-ai-plan/gemini-4-neon#xhigh',
+        time_created: clock - 20_000,
+        time_updated: clock - 1_000,
+        time_busy: clock - 18_000,
+        time_idle: 0,
+        idle_outcome: '',
+      },
+      ses_beta_2: {
+        id: 'ses_beta_2',
+        title: '[cid:conv_bbb] Other conversation task',
+        directory: '/tmp/repo-b',
+        model: 'google-ai-plan/gemini-4-neon',
+        time_created: clock - 15_000,
+        time_updated: clock - 2_000,
+        time_busy: clock - 12_000,
+        time_idle: clock - 2_000,
+        idle_outcome: 'succeeded',
+      },
+    };
+
+    const partsBySession = {
+      ses_alpha_1: [
+        {
+          message_id: 'm1',
+          ordinal: 0,
+          type: 'reasoning',
+          call_id: null,
+          time_created: clock - 15_000,
+          time_updated: clock - 14_000,
+          data: JSON.stringify({ type: 'reasoning', text: '**Step 1**\n\nReading schema' }),
+        },
+        {
+          message_id: 'm1',
+          ordinal: 1,
+          type: 'reasoning',
+          call_id: null,
+          time_created: clock - 13_500,
+          time_updated: clock - 13_500,
+          data: JSON.stringify({ type: 'reasoning', text: '', native: { interactionSignature: 'sig' } }),
+        },
+        {
+          message_id: 'm1',
+          ordinal: 2,
+          type: 'tool',
+          call_id: 'c1',
+          time_created: clock - 12_000,
+          time_updated: clock - 10_000,
+          data: JSON.stringify({ type: 'tool', name: 'read', state: { status: 'completed', input: { path: 'index.js' } } }),
+        },
+        {
+          message_id: 'm2',
+          ordinal: 0,
+          type: 'text',
+          call_id: null,
+          time_created: clock - 5_000,
+          time_updated: clock - 4_000,
+          data: JSON.stringify({ type: 'text', text: 'All checks passed.' }),
+        },
+      ],
+    };
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      sqliteExecFile: async (_bin, args) => {
+        sqliteCalls += 1;
+        assert.equal(args[0], '-readonly');
+        const sql = args[args.length - 1];
+        if (sql.includes('FROM session_v2')) {
+          const m = /WHERE id = '([^']+)'/.exec(sql);
+          const row = m && sessionsById[m[1]];
+          return { stdout: JSON.stringify(row ? [row] : []), stderr: '' };
+        }
+        if (sql.includes('FROM session_part')) {
+          assert.match(sql, /substr\(data, 1, 8000\)/);
+          assert.match(sql, /ORDER BY time_created DESC, ordinal DESC/);
+          assert.match(sql, /ORDER BY time_created ASC, ordinal ASC/);
+          const m = /WHERE session_id = '([^']+)'/.exec(sql);
+          const rows = (m && partsBySession[m[1]]) || [];
+          return { stdout: JSON.stringify(rows), stderr: '' };
+        }
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    // Rejects invalid / SQL-injection session IDs before touching sqlite
+    const bad1 = await svc.getSessionStream({ sessionId: "ses_1' OR 1=1--", conversationId: 'conv_aaa' });
+    assert.equal(bad1.ok, false);
+    assert.equal(bad1.error, 'invalid_session_id');
+    const bad2 = await svc.getSessionStream({ sessionId: 'ab', conversationId: 'conv_aaa' });
+    assert.equal(bad2.ok, false);
+    assert.equal(bad2.error, 'invalid_session_id');
+    assert.equal(sqliteCalls, 0);
+
+    // Enforces per-conversation isolation (conv_aaa cannot read conv_bbb's session)
+    const denied = await svc.getSessionStream({ sessionId: 'ses_beta_2', conversationId: 'conv_aaa_full' });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error, 'session_not_found');
+    assert.equal(sqliteCalls, 1); // queried session_v2 only, never touched session_part
+
+    // Matching conversation succeeds with chronological order & signature-only part filtered
+    const okRes = await svc.getSessionStream({ sessionId: 'ses_alpha_1', conversationId: 'conv_aaa_full', limit: 24 });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.session.id, 'ses_alpha_1');
+    assert.equal(okRes.session.title, 'Build stream card');
+    assert.equal(okRes.session.status, 'running');
+    assert.deepEqual(
+      okRes.items.map((it) => it.key),
+      ['m1:0', 'm1:2', 'm2:0']
+    );
+    assert.equal(okRes.items[0].title, 'Step 1');
+    assert.equal(okRes.items[1].target, 'index.js');
+    assert.equal(okRes.items[2].body, 'All checks passed.');
+    assert.equal(sqliteCalls, 3);
+
+    // Short 1.2s cache TTL hits cache on immediate repeat
+    clock += 500;
+    const cachedRes = await svc.getSessionStream({ sessionId: 'ses_alpha_1', conversationId: 'conv_aaa_full', limit: 24 });
+    assert.equal(cachedRes.ok, true);
+    assert.equal(sqliteCalls, 3);
+
+    // Empty conversationId allows reading any existing session
+    const globalRes = await svc.getSessionStream({ sessionId: 'ses_beta_2', conversationId: '' });
+    assert.equal(globalRes.ok, true);
+    assert.equal(globalRes.session.status, 'done');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleOpenCodeStudioBinding routes get-session-stream to service without broadcasting', async () => {
+  const seenCalls = [];
+  const svc = {
+    async getSessionStream(args) {
+      seenCalls.push(args);
+      return {
+        ok: true,
+        session: { id: args.sessionId, title: 'Live Worker', model: 'G4-Neon', status: 'running' },
+        items: [{ key: 'm1:0', type: 'reasoning', title: 'Plan', body: 'Check files' }],
+        truncated: false,
+        fetchedAt: 12345,
+      };
+    },
+  };
+  const evals = [];
+  const entryA = { session: { id: 'A', closed: false }, sidebarDocument: 1 };
+  const entryB = { session: { id: 'B', closed: false }, sidebarDocument: 1 };
+  const rpc = {
+    getCdp: () => ({ readConfig: () => ({ opencodeStudio: 'on' }), shouldEnableOpenCodeStudio: () => true }),
+    sessionRegistry: { sessions: new Map([['A', entryA], ['B', entryB]]) },
+  };
+
+  const res = await handleOpenCodeStudioBinding(
+    rpc,
+    entryA,
+    JSON.stringify({
+      id: 42,
+      action: 'get-session-stream',
+      payload: { sessionId: 'ses_live_99', conversationId: 'conv_xyz_123', limit: 16 },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      resolveTrustedBroadcastContextId: () => ({ ok: true, contextId: 20 }),
+      sendFireAndForgetEval: async (session, expr, ctxId) => {
+        evals.push({ sessionId: session.id, expr, ctxId });
+      },
+      service: svc,
+    }
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.session.id, 'ses_live_99');
+  assert.equal(seenCalls.length, 1);
+  assert.deepEqual(seenCalls[0], {
+    sessionId: 'ses_live_99',
+    conversationId: 'conv_xyz_123',
+    limit: 16,
+  });
+  // Only resolves caller window A, no broadcast to peer window B
+  assert.equal(evals.length, 1);
+  assert.equal(evals[0].sessionId, 'A');
+  assert.match(evals[0].expr, /__agPrismOpenCodeStudioResolve/);
+});
+
+test('getSessionStream translate: true attaches redacted titleZh/bodyZh, skips CJK, and caches across repeated calls', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  fs.writeFileSync(fakeDb, '');
+  let clock = 1_750_000_000_000;
+
+  try {
+    const sessionRow = {
+      id: 'ses_trans_1',
+      title: '[cid:conv_tr1] Stream translation test',
+      directory: '/tmp/repo-tr',
+      model: 'google-ai-plan/gemini-4-neon#xhigh',
+      time_created: clock - 10_000,
+      time_updated: clock - 1_000,
+      time_busy: clock - 8_000,
+      time_idle: 0,
+      idle_outcome: '',
+    };
+    const partRows = [
+      {
+        message_id: 'm1',
+        ordinal: 0,
+        type: 'reasoning',
+        call_id: null,
+        time_created: clock - 9_000,
+        time_updated: clock - 8_500,
+        data: JSON.stringify({ type: 'reasoning', text: '**Analyze auth**\n\nInspecting token layout' }),
+      },
+      {
+        message_id: 'm1',
+        ordinal: 1,
+        type: 'reasoning',
+        call_id: null,
+        time_created: clock - 8_000,
+        time_updated: clock - 7_500,
+        data: JSON.stringify({ type: 'reasoning', text: '**检查配置**\n\n正在检查 API 参数' }),
+      },
+      {
+        message_id: 'm1',
+        ordinal: 2,
+        type: 'reasoning',
+        call_id: null,
+        time_created: clock - 7_000,
+        time_updated: clock - 6_500,
+        data: JSON.stringify({ type: 'reasoning', text: 'Verify fallback path' }),
+      },
+      {
+        message_id: 'm1',
+        ordinal: 3,
+        type: 'tool',
+        call_id: 'c1',
+        time_created: clock - 6_000,
+        time_updated: clock - 5_500,
+        data: JSON.stringify({ type: 'tool', name: 'read', state: { status: 'completed', input: { path: 'rpc.mjs' } } }),
+      },
+    ];
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      translateWaitMs: 200,
+      sqliteExecFile: async (_bin, args) => {
+        const sql = args[args.length - 1];
+        if (sql.includes('FROM session_v2')) return { stdout: JSON.stringify([sessionRow]), stderr: '' };
+        if (sql.includes('FROM session_part')) return { stdout: JSON.stringify(partRows), stderr: '' };
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    const translateCalls = [];
+    const translator = {
+      async translateThought(req) {
+        translateCalls.push(req);
+        if (req.text.startsWith('**Analyze auth**')) {
+          return {
+            ok: true,
+            text: '**分析认证 sk-secret1234567890**\n\n检查令牌 ghp_secretTokenValue123456 布局',
+          };
+        }
+        if (req.text === 'Verify fallback path') {
+          return { ok: true, text: '验证回退路径' };
+        }
+        return { ok: false };
+      },
+    };
+
+    const res1 = await svc.getSessionStream({
+      sessionId: 'ses_trans_1',
+      conversationId: 'conv_tr1_full',
+      translate: true,
+      translator,
+      translateMode: 'ai',
+      targetLang: 'zh-CN',
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.translating, false);
+    assert.equal(translateCalls.length, 2);
+    assert.deepEqual(
+      translateCalls.map((c) => ({ text: c.text, mode: c.mode, targetLang: c.targetLang })).sort((a, b) => a.text.localeCompare(b.text)),
+      [
+        { text: '**Analyze auth**\n\nInspecting token layout', mode: 'ai', targetLang: 'zh-CN' },
+        { text: 'Verify fallback path', mode: 'ai', targetLang: 'zh-CN' },
+      ]
+    );
+    // Title + body translated and secrets redacted
+    assert.match(res1.items[0].titleZh, /^分析认证 \*\*\*REDACTED\*\*\*$/);
+    assert.doesNotMatch(res1.items[0].titleZh, /sk-secret1234567890/);
+    assert.match(res1.items[0].bodyZh, /^检查令牌 \*\*\*REDACTED\*\*\* 布局$/);
+    assert.doesNotMatch(res1.items[0].bodyZh, /ghp_secretTokenValue123456/);
+    // Mostly CJK reasoning skipped
+    assert.equal(res1.items[1].titleZh, undefined);
+    assert.equal(res1.items[1].bodyZh, undefined);
+    // Body-only reasoning attaches bodyZh only
+    assert.equal(res1.items[2].titleZh, undefined);
+    assert.equal(res1.items[2].bodyZh, '验证回退路径');
+    // Tool item untouched
+    assert.equal(res1.items[3].titleZh, undefined);
+    assert.equal(res1.items[3].bodyZh, undefined);
+
+    // Expire streamCache so SQLite is re-queried; translationCache still avoids re-translating
+    clock += 2000;
+    const res2 = await svc.getSessionStream({
+      sessionId: 'ses_trans_1',
+      conversationId: 'conv_tr1_full',
+      translate: true,
+      translator,
+      translateMode: 'ai',
+      targetLang: 'zh-CN',
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.translating, false);
+    assert.equal(translateCalls.length, 2);
+    assert.equal(res2.items[0].titleZh, res1.items[0].titleZh);
+    assert.equal(res2.items[0].bodyZh, res1.items[0].bodyZh);
+    assert.equal(res2.items[2].bodyZh, '验证回退路径');
+
+    // resetCaches clears translationCache as well
+    svc.resetCaches();
+    clock += 2000;
+    const res3 = await svc.getSessionStream({
+      sessionId: 'ses_trans_1',
+      conversationId: 'conv_tr1_full',
+      translate: true,
+      translator,
+      translateMode: 'ai',
+      targetLang: 'zh-CN',
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(translateCalls.length, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('getSessionStream does not block beyond translateWaitMs on slow translator, caps concurrency <= 3, and returns cached translation next call', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  fs.writeFileSync(fakeDb, '');
+  const clock = 1_750_000_000_000;
+
+  try {
+    const sessionRow = {
+      id: 'ses_slow_1',
+      title: '[cid:conv_slow] Slow translator test',
+      directory: '/tmp/repo-slow',
+      model: 'google-ai-plan/gemini-4-neon',
+      time_created: clock - 10_000,
+      time_updated: clock - 1_000,
+      time_busy: clock - 8_000,
+      time_idle: 0,
+      idle_outcome: '',
+    };
+    const partRows = [0, 1, 2, 3].map((idx) => ({
+      message_id: 'm1',
+      ordinal: idx,
+      type: 'reasoning',
+      call_id: null,
+      time_created: clock - (10_000 - idx * 1000),
+      time_updated: clock - (9_500 - idx * 1000),
+      data: JSON.stringify({ type: 'reasoning', text: `**Step ${idx + 1}**\n\nChecking module ${idx + 1}` }),
+    }));
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      translateWaitMs: 30,
+      sqliteExecFile: async (_bin, args) => {
+        const sql = args[args.length - 1];
+        if (sql.includes('FROM session_v2')) return { stdout: JSON.stringify([sessionRow]), stderr: '' };
+        if (sql.includes('FROM session_part')) return { stdout: JSON.stringify(partRows), stderr: '' };
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    let active = 0;
+    let maxConcurrent = 0;
+    let totalCalls = 0;
+    let completed = 0;
+    let markAllDone = null;
+    const allDone = new Promise((resolve) => {
+      markAllDone = resolve;
+    });
+    const translator = {
+      translateThought({ text }) {
+        totalCalls += 1;
+        active += 1;
+        if (active > maxConcurrent) maxConcurrent = active;
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            active -= 1;
+            const m = /^\*\*Step (\d+)\*\*/.exec(text);
+            const num = m ? m[1] : '?';
+            resolve({ ok: true, text: `**步骤 ${num}**\n\n正在检查模块 ${num}` });
+            completed += 1;
+            if (completed >= 4 && markAllDone) markAllDone();
+          }, 80);
+          if (typeof timer?.unref === 'function') timer.unref();
+        });
+      },
+    };
+
+    const t0 = Date.now();
+    const first = await svc.getSessionStream({
+      sessionId: 'ses_slow_1',
+      conversationId: 'conv_slow_full',
+      translate: true,
+      translator,
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(first.ok, true);
+    assert.equal(first.translating, true);
+    assert.ok(elapsed < 180, `Expected fast-wait return (<180ms), got ${elapsed}ms`);
+    assert.ok(maxConcurrent <= 3, `Expected concurrency <= 3, got ${maxConcurrent}`);
+
+    // Wait deterministically for all 4 background translations to finish and populate cache
+    await allDone;
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Subsequent call within streamCache TTL still picks up freshly cached translations
+    const second = await svc.getSessionStream({
+      sessionId: 'ses_slow_1',
+      conversationId: 'conv_slow_full',
+      translate: true,
+      translator,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.translating, false);
+    assert.equal(totalCalls, 4);
+    assert.ok(maxConcurrent <= 3, `Expected concurrency <= 3, got ${maxConcurrent}`);
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(second.items[i].titleZh, `步骤 ${i + 1}`);
+      assert.equal(second.items[i].bodyZh, `正在检查模块 ${i + 1}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('getSessionStream degrades gracefully on translator error, ok:false, or missing translator', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  fs.writeFileSync(fakeDb, '');
+  let clock = 1_750_000_000_000;
+
+  try {
+    const sessionRow = {
+      id: 'ses_err_1',
+      title: '[cid:conv_err] Graceful degrade',
+      directory: '/tmp/repo-err',
+      model: 'google-ai-plan/gemini-4-neon',
+      time_created: clock - 5_000,
+      time_updated: clock - 1_000,
+      time_busy: 0,
+      time_idle: clock - 1_000,
+      idle_outcome: 'succeeded',
+    };
+    const partRows = [
+      {
+        message_id: 'm1',
+        ordinal: 0,
+        type: 'reasoning',
+        call_id: null,
+        time_created: clock - 4_000,
+        time_updated: clock - 3_500,
+        data: JSON.stringify({ type: 'reasoning', text: '**Plan**\n\nCheck status' }),
+      },
+    ];
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      translateWaitMs: 100,
+      sqliteExecFile: async (_bin, args) => {
+        const sql = args[args.length - 1];
+        if (sql.includes('FROM session_v2')) return { stdout: JSON.stringify([sessionRow]), stderr: '' };
+        if (sql.includes('FROM session_part')) return { stdout: JSON.stringify(partRows), stderr: '' };
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    // Missing translator
+    const noTrans = await svc.getSessionStream({
+      sessionId: 'ses_err_1',
+      conversationId: 'conv_err_full',
+      translate: true,
+      translator: null,
+    });
+    assert.equal(noTrans.ok, true);
+    assert.equal(noTrans.translating, false);
+    assert.equal(noTrans.items[0].title, 'Plan');
+    assert.equal(noTrans.items[0].titleZh, undefined);
+
+    // Rejecting translator
+    clock += 2000;
+    const errRes = await svc.getSessionStream({
+      sessionId: 'ses_err_1',
+      conversationId: 'conv_err_full',
+      translate: true,
+      translator: {
+        async translateThought() {
+          throw new Error('upstream_down');
+        },
+      },
+    });
+    assert.equal(errRes.ok, true);
+    assert.equal(errRes.translating, false);
+    assert.equal(errRes.items[0].body, 'Check status');
+    assert.equal(errRes.items[0].bodyZh, undefined);
+
+    // Translator returning { ok: false }
+    clock += 2000;
+    const falseRes = await svc.getSessionStream({
+      sessionId: 'ses_err_1',
+      conversationId: 'conv_err_full',
+      translate: true,
+      translator: {
+        async translateThought() {
+          return { ok: false, error: 'quota_exceeded' };
+        },
+      },
+    });
+    assert.equal(falseRes.ok, true);
+    assert.equal(falseRes.translating, false);
+    assert.equal(falseRes.items[0].bodyZh, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleOpenCodeStudioBinding resolves ensureThoughtService and passes translateMode/targetLang when translate is true', async () => {
+  const seenCalls = [];
+  const svc = {
+    async getSessionStream(args) {
+      seenCalls.push(args);
+      return {
+        ok: true,
+        session: { id: args.sessionId, title: 'Live Worker', model: 'G4-Neon', status: 'running' },
+        items: [],
+        truncated: false,
+        fetchedAt: 12345,
+        translating: false,
+      };
+    },
+  };
+
+  const entry = { session: { id: 'A', closed: false }, sidebarDocument: 1 };
+  const fakeTranslator = { translateThought: async () => ({ ok: true, text: '已翻译' }) };
+  let ensureCalls = 0;
+
+  // 1. Resolves ensureThoughtService and forwards ai + zh-TW
+  const rpcAi = {
+    getCdp: () => ({
+      readConfig: () => ({ opencodeStudio: 'on', thoughtTranslate: 'ai', language: 'zh-TW' }),
+      shouldEnableOpenCodeStudio: () => true,
+    }),
+    channelOrchestrator: {
+      services: {
+        async ensureThoughtService() {
+          ensureCalls += 1;
+          return fakeTranslator;
+        },
+      },
+    },
+  };
+  const res1 = await handleOpenCodeStudioBinding(
+    rpcAi,
+    entry,
+    JSON.stringify({
+      id: 101,
+      action: 'get-session-stream',
+      payload: { sessionId: 'ses_tr_ai', conversationId: 'conv_tr_123', limit: 20, translate: true },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      sendFireAndForgetEval: async () => {},
+      service: svc,
+    }
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(ensureCalls, 1);
+  assert.equal(seenCalls.length, 1);
+  assert.deepEqual(seenCalls[0], {
+    sessionId: 'ses_tr_ai',
+    conversationId: 'conv_tr_123',
+    limit: 20,
+    translate: true,
+    translator: fakeTranslator,
+    translateMode: 'ai',
+    targetLang: 'zh-TW',
+  });
+
+  // 2. Gracefully handles rejecting ensureThoughtService and defaults to machine / zh-CN
+  const rpcErr = {
+    getCdp: () => ({
+      readConfig: () => ({ opencodeStudio: 'on' }),
+      shouldEnableOpenCodeStudio: () => true,
+    }),
+    channelOrchestrator: {
+      services: {
+        async ensureThoughtService() {
+          throw new Error('service_unavailable');
+        },
+      },
+    },
+  };
+  const res2 = await handleOpenCodeStudioBinding(
+    rpcErr,
+    entry,
+    JSON.stringify({
+      id: 102,
+      action: 'get-session-stream',
+      payload: { sessionId: 'ses_tr_def', conversationId: 'conv_tr_123', limit: 12, translate: true },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      sendFireAndForgetEval: async () => {},
+      service: svc,
+    }
+  );
+  assert.equal(res2.ok, true);
+  assert.equal(seenCalls.length, 2);
+  assert.deepEqual(seenCalls[1], {
+    sessionId: 'ses_tr_def',
+    conversationId: 'conv_tr_123',
+    limit: 12,
+    translate: true,
+    translator: null,
+    translateMode: 'machine',
+    targetLang: 'zh-CN',
+  });
+
+  // 3. Explicit translator option bypasses ensureThoughtService
+  const overrideTranslator = { translateThought: async () => ({ ok: true, text: '覆盖翻译' }) };
+  await handleOpenCodeStudioBinding(
+    rpcAi,
+    entry,
+    JSON.stringify({
+      id: 103,
+      action: 'get-session-stream',
+      payload: { sessionId: 'ses_tr_opt', conversationId: 'conv_tr_123', limit: 8, translate: true },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      sendFireAndForgetEval: async () => {},
+      service: svc,
+      translator: overrideTranslator,
+    }
+  );
+  assert.equal(ensureCalls, 1);
+  assert.equal(seenCalls[2].translator, overrideTranslator);
 });
 

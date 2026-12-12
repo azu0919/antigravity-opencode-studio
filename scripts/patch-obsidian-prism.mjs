@@ -119,9 +119,13 @@ const HOOK_SPECS = [
       },
       {
         name: 'constants-actions',
-        check: 'export const OPENCODE_STUDIO_ALLOWED_ACTIONS',
-        insertAfter: "export const COMPOSER_DRAFTS_ALLOWED_ACTIONS = new Set([\n  'drafts-load',\n  'drafts-upsert',\n  'drafts-delete',\n  'drafts-clear',\n]);",
-        addition: "\n\nexport const OPENCODE_STUDIO_MAX_PAYLOAD = 16384;\nexport const OPENCODE_STUDIO_ALLOWED_ACTIONS = new Set([\n  'get-status',\n  'set-enabled',\n  'set-model',\n]);",
+        check: "'get-session-stream'",
+        replaceTargets: [
+          "export const COMPOSER_DRAFTS_ALLOWED_ACTIONS = new Set([\n  'drafts-load',\n  'drafts-upsert',\n  'drafts-delete',\n  'drafts-clear',\n]);\n\nexport const OPENCODE_STUDIO_MAX_PAYLOAD = 16384;\nexport const OPENCODE_STUDIO_ALLOWED_ACTIONS = new Set([\n  'get-status',\n  'set-enabled',\n  'set-model',\n]);",
+          "export const COMPOSER_DRAFTS_ALLOWED_ACTIONS = new Set([\n  'drafts-load',\n  'drafts-upsert',\n  'drafts-delete',\n  'drafts-clear',\n]);",
+        ],
+        replacement:
+          "export const COMPOSER_DRAFTS_ALLOWED_ACTIONS = new Set([\n  'drafts-load',\n  'drafts-upsert',\n  'drafts-delete',\n  'drafts-clear',\n]);\n\nexport const OPENCODE_STUDIO_MAX_PAYLOAD = 16384;\nexport const OPENCODE_STUDIO_ALLOWED_ACTIONS = new Set([\n  'get-status',\n  'set-enabled',\n  'set-model',\n  'get-session-stream',\n]);",
       },
     ],
   },
