@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import {
   ALLOWED_WEB_ASSET_MIME,
@@ -201,6 +202,20 @@ test('1. validateWebWallpaperAssetPath enforces strict allowlist & traversal/sym
   // entryOnly rejects JS
   assert.equal(validateWebWallpaperAssetPath(fx.webDir, 'vendor/spine.js', { entryOnly: true }).ok, false);
 
+  // Normalize benign ./ and // segments
+  for (const rel of ['./image/c.skel', 'image//c.skel', './image/./c.skel', 'image///c.skel']) {
+    const norm = validateWebWallpaperAssetPath(fx.webDir, rel);
+    assert.equal(norm.ok, true, `expected normalized ok for ${rel}, got ${norm.code}: ${norm.error}`);
+    assert.equal(norm.relPath, 'image/c.skel');
+    assert.equal(norm.mimeType, 'application/octet-stream');
+  }
+  assert.equal(validateWebWallpaperAssetPath(fx.webDir, '.').ok, false);
+  assert.equal(validateWebWallpaperAssetPath(fx.webDir, '././').ok, false);
+  assert.equal(validateWebWallpaperAssetPath(fx.webDir, './../escape.txt').ok, false);
+  assert.equal(validateWebWallpaperAssetPath(fx.webDir, 'image//../escape.txt').ok, false);
+  assert.equal(validateWebWallpaperAssetPath(fx.webDir, './link.txt').code, 'symlink-not-allowed');
+  assert.equal(validateWebWallpaperAssetPath(fx.webDir, './evil.sh').code, 'unsupported-extension');
+
   // Reject traversal, symlinks, disallowed extensions, absolute paths, backslashes
   assert.equal(validateWebWallpaperAssetPath(fx.webDir, '../escape.txt').ok, false);
   assert.equal(validateWebWallpaperAssetPath(fx.webDir, 'image/../../escape.txt').ok, false);
@@ -346,6 +361,26 @@ test('3. select-steam on web wallpaper serves sandboxed loopback HTML/assets/pre
   assert.equal(jsRes.status, 200);
   assert.equal(jsRes.headers['content-type'], 'application/javascript; charset=utf-8');
   assert.ok(jsRes.text.includes('__spineLoaded'));
+
+  // Benign ./ and // segments normalize cleanly over HTTP too
+  for (const normPath of [
+    `/wallpaper/${token}/${rev}/web/200002/./image/test.skel`,
+    `/wallpaper/${token}/${rev}/web/200002/image//test.skel`,
+  ]) {
+    const normRes = await rawHttpRequest({
+      port,
+      rawPath: normPath,
+      headers: { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(normRes.status, 200, `expected 200 for ${normPath}, got ${normRes.status}`);
+    assert.deepEqual(normRes.body, Buffer.from([0x53, 0x4b, 0x45, 0x4c, 0x01, 0x02, 0x03, 0x04]));
+  }
+  const dotOnlyRes = await rawHttpRequest({
+    port,
+    rawPath: `/wallpaper/${token}/${rev}/web/200002/././`,
+    headers: { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert.equal(dotOnlyRes.status, 403);
 
   // Range request (206 Partial Content)
   const rangeRes = await rawHttpRequest({
@@ -496,4 +531,192 @@ test('4. sync-wallpaper-machine & createWallpaperMachineFollower auto-follow vid
   writeStatus(fx.statusPath, '100001', 'video', 'Neon Rain Video', '2026-12-11T00:00:04Z');
   await new Promise((r) => setTimeout(r, 140));
   assert.equal(autoEvents.length, countBeforeDispose);
+});
+
+test('5. buildWebEntryShimHtml auto-sets crossOrigin=anonymous and buildWebSandboxCsp allows wasm-unsafe-eval & blob styles', () => {
+  const csp = buildWebSandboxCsp(43210);
+  assert.ok(csp.includes("script-src http://127.0.0.1:43210 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:;"));
+  assert.ok(csp.includes("style-src http://127.0.0.1:43210 'unsafe-inline' blob:;"));
+
+  const html = buildWebEntryShimHtml('<!doctype html><html><head></head><body></body></html>', {});
+  const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(m && m[1], 'expected injected shim script');
+
+  const srcLog = [];
+  class NativeImage {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+      this.crossOrigin = null;
+      this._src = '';
+    }
+    get src() { return this._src; }
+    set src(v) {
+      srcLog.push({ crossOriginAtSet: this.crossOrigin, val: v });
+      this._src = v;
+    }
+  }
+  class FakeDocument {
+    constructor() { this.readyState = 'complete'; }
+    createElement(tag) { return { tagName: String(tag).toUpperCase(), crossOrigin: null }; }
+    querySelectorAll() { return []; }
+    addEventListener() {}
+  }
+  const doc = new FakeDocument();
+  const sandbox = {
+    Document: FakeDocument,
+    document: doc,
+    HTMLImageElement: NativeImage,
+    Image: NativeImage,
+    addEventListener() {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(m[1], sandbox);
+
+  // 1) Wrapped window.Image sets crossOrigin and preserves instanceof & ctor args
+  const img1 = new sandbox.Image(64, 32);
+  assert.equal(img1.crossOrigin, 'anonymous');
+  assert.equal(img1.width, 64);
+  assert.equal(img1.height, 32);
+  assert.equal(img1 instanceof sandbox.Image, true);
+  assert.equal(img1 instanceof NativeImage, true);
+
+  // 2) Document.prototype.createElement sets crossOrigin for img/video (case-insensitive) only
+  assert.equal(doc.createElement('img').crossOrigin, 'anonymous');
+  assert.equal(doc.createElement('IMG').crossOrigin, 'anonymous');
+  assert.equal(doc.createElement('video').crossOrigin, 'anonymous');
+  assert.equal(doc.createElement('VIDEO').crossOrigin, 'anonymous');
+  assert.equal(doc.createElement('div').crossOrigin, null);
+
+  // 3) HTMLImageElement.prototype.src setter auto-sets crossOrigin for non-data/blob URLs before native setter
+  const rawImg = new NativeImage();
+  rawImg.src = 'assets/hero.png';
+  assert.equal(rawImg.crossOrigin, 'anonymous');
+  assert.deepEqual(srcLog.at(-1), { crossOriginAtSet: 'anonymous', val: 'assets/hero.png' });
+
+  const dataImg = new NativeImage();
+  dataImg.src = 'data:image/png;base64,AAAA';
+  assert.equal(dataImg.crossOrigin, null);
+
+  const blobImg = new NativeImage();
+  blobImg.src = 'blob:null/1234';
+  assert.equal(blobImg.crossOrigin, null);
+
+  const explicitImg = new NativeImage();
+  explicitImg.crossOrigin = 'use-credentials';
+  explicitImg.src = 'assets/cred.png';
+  assert.equal(explicitImg.crossOrigin, 'use-credentials');
+});
+
+test('6. select-steam on scene item defaults to preview fallback when Scene DLC is unavailable unless explicitly disabled', async (t) => {
+  const fx = makeTempFixture();
+  const configPath = path.join(fx.root, 'wallpaper-config.json');
+  const svc = createWallpaperService({
+    configPath,
+    platform: 'darwin',
+    homeDir: fx.root,
+    wallpaperMachineDir: fx.wmDir,
+  });
+  t.after(() => {
+    svc.dispose();
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  await svc.handleRpc('authorize-steam', { path: fx.libraryDir });
+  await svc.handleRpc('scan-steam');
+
+  // Default (allowScenePreviewFallback omitted): automatically falls back to preview cover
+  const fallbackRes = await svc.handleRpc('select-steam', { workshopId: '300003' });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.coverOnly, true);
+  assert.equal(fallbackRes.scenePreviewFallback, true);
+  assert.equal(fallbackRes.config.slotMediaMeta.dark.mediaType, 'image');
+
+  // Explicitly disabled: still rejects with scene-dlc-required
+  const strictRes = await svc.handleRpc('select-steam', { workshopId: '300003', allowScenePreviewFallback: false });
+  assert.equal(strictRes.ok, false);
+  assert.equal(strictRes.code, 'scene-dlc-required');
+});
+
+test('7. manual select-steam / select-recent / pick-media / clear-media disables followWallpaperMachine and stops wmFollower', async (t) => {
+  const fx = makeTempFixture();
+  const configPath = path.join(fx.root, 'wallpaper-config.json');
+  const pickedPng = path.join(fx.root, 'manual-pick.png');
+  fs.writeFileSync(pickedPng, VALID_PNG_BYTES);
+  let pickResult = { ok: true, canceled: false, path: pickedPng };
+  writeStatus(fx.statusPath, '100001', 'video', 'Neon Rain Video', '2026-12-11T00:00:01Z');
+
+  const autoEvents = [];
+  const svc = createWallpaperService({
+    configPath,
+    platform: 'darwin',
+    homeDir: fx.root,
+    wallpaperMachineDir: fx.wmDir,
+    wmPollIntervalMs: 40,
+    pickMediaImpl: async () => pickResult,
+    onAutoConfigChanged: (cfg) => autoEvents.push(cfg),
+  });
+  t.after(() => {
+    svc.dispose();
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  // Enable followWallpaperMachine
+  const sync1 = await svc.handleRpc('sync-wallpaper-machine', { follow: true });
+  assert.equal(sync1.ok, true);
+  assert.equal(sync1.config.steam.followWallpaperMachine, true);
+  assert.equal(sync1.wallpaperMachine.following, true);
+
+  // 1) Manual select-steam disables followWallpaperMachine & stops wmFollower
+  const manualSteam = await svc.handleRpc('select-steam', { workshopId: '200002' });
+  assert.equal(manualSteam.ok, true);
+  assert.equal(manualSteam.config.steam.followWallpaperMachine, false);
+  assert.equal(manualSteam.wallpaperMachine.following, false);
+
+  // Subsequent status.json change must NOT overwrite manual choice
+  const eventsAfterManual = autoEvents.length;
+  await new Promise((r) => setTimeout(r, 30));
+  writeStatus(fx.statusPath, '100001', 'video', 'Neon Rain Video', '2026-12-11T00:00:02Z');
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(autoEvents.length, eventsAfterManual);
+  assert.equal(svc.getConfigSync().slots.dark.source.steamId, '200002');
+
+  // 2) Re-enable follow; canceled pick-media must NOT disable follow
+  await svc.handleRpc('save-config', { steam: { followWallpaperMachine: true } });
+  assert.equal(svc.getConfigSync().steam.followWallpaperMachine, true);
+  pickResult = { ok: true, canceled: true };
+  const canceledPick = await svc.handleRpc('pick-media', {});
+  assert.equal(canceledPick.canceled, true);
+  assert.equal(svc.getConfigSync().steam.followWallpaperMachine, true);
+
+  // 3) Successful pick-media disables followWallpaperMachine
+  pickResult = { ok: true, canceled: false, path: pickedPng };
+  const manualPick = await svc.handleRpc('pick-media', {});
+  assert.equal(manualPick.ok, true);
+  assert.equal(manualPick.config.steam.followWallpaperMachine, false);
+  assert.equal(manualPick.wallpaperMachine.following, false);
+  const recentId = manualPick.config.library?.recent?.[0]?.id;
+  assert.ok(recentId, 'expected picked media in config.library.recent');
+
+  // 4) Re-enable follow; manual select-recent disables followWallpaperMachine
+  await svc.handleRpc('save-config', { steam: { followWallpaperMachine: true } });
+  const manualRecent = await svc.handleRpc('select-recent', { id: recentId });
+  assert.equal(manualRecent.ok, true);
+  assert.equal(manualRecent.config.steam.followWallpaperMachine, false);
+  assert.equal(manualRecent.wallpaperMachine.following, false);
+
+  // 5) Re-enable follow; manual clear-media disables followWallpaperMachine
+  await svc.handleRpc('save-config', { steam: { followWallpaperMachine: true } });
+  const manualClear = await svc.handleRpc('clear-media', {});
+  assert.equal(manualClear.ok, true);
+  assert.equal(manualClear.config.steam.followWallpaperMachine, false);
+  assert.equal(manualClear.wallpaperMachine.following, false);
+
+  // 6) _fromWmFollower: true preserves followWallpaperMachine
+  await svc.handleRpc('save-config', { steam: { followWallpaperMachine: true } });
+  const followerSel = await svc.handleRpc('select-steam', { workshopId: '200002', _fromWmFollower: true });
+  assert.equal(followerSel.ok, true);
+  assert.equal(svc.getConfigSync().steam.followWallpaperMachine, true);
 });

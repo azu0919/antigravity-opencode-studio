@@ -276,6 +276,10 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       '  function attachFx(bgCanvas) {',
       "      if (!bgCanvas || rt.mediaTag === 'IMG' || rt.mediaTag === 'VIDEO') { releaseFxCanvas(); return; }",
       '  }',
+      '  function syncHoleAvoidance(hole, prev) {',
+      '      if (hole) applyCssVars();',
+      "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();",
+      '  }',
       '  return {',
       '    skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx,',
       '      syncProceduralState, ensureSplitCurtain, unmountSplitCurtain, setSplit, syncVideoPlayback,',
@@ -585,7 +589,45 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
     // First apply current patch so all 21 backups contain original upstream files
     patchWallpaperMachine({ prismDir: dir });
 
-    // Revert the 4 upgraded files to their exact v1.1 Scheme 2 state
+    // Revert the 7 upgraded files to their exact v1.1 Scheme 2 state
+    const v1_1MediaSec = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), 'utf8')
+      .replace(
+        [
+          "  const rawParts = relNorm.split('/');",
+          '  const parts = [];',
+          '  for (const seg of rawParts) {',
+          "    if (seg === '..') {",
+          "      return { ok: false, code: 'path-outside-root', error: 'Web asset path traversal is not allowed' };",
+          '    }',
+          "    if (!seg || seg === '.') continue;",
+          '    parts.push(seg);',
+          '  }',
+          '  if (parts.length === 0) {',
+          "    return { ok: false, code: 'invalid-path', error: 'Web asset path is empty' };",
+          '  }',
+          '',
+          "  const normRel = parts.join('/');",
+          '  const ext = path.extname(normRel).toLowerCase();',
+        ].join('\n'),
+        [
+          "  const parts = relNorm.split('/');",
+          '  if (parts.length === 0) {',
+          "    return { ok: false, code: 'invalid-path', error: 'Web asset path is empty' };",
+          '  }',
+          '  for (const seg of parts) {',
+          "    if (!seg || seg === '.') {",
+          "      return { ok: false, code: 'invalid-path', error: 'Web asset path contains empty or dot segment' };",
+          '    }',
+          "    if (seg === '..') {",
+          "      return { ok: false, code: 'path-outside-root', error: 'Web asset path traversal is not allowed' };",
+          '    }',
+          '  }',
+          '',
+          '  const ext = path.extname(relNorm).toLowerCase();',
+        ].join('\n')
+      );
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), v1_1MediaSec, 'utf8');
+
     const v1_1MediaStream = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8')
       .replace(
         /export function buildWebEntryShimHtml[\s\S]*?export function parseSingleByteRange\(rangeHeader, fileSize\) \{/,
@@ -633,6 +675,40 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
           '}',
           '',
           'export function parseSingleByteRange(rangeHeader, fileSize) {',
+        ].join('\n')
+      )
+      .replace(
+        [
+          '      for (const seg of rawSegs) {',
+          '        if (!seg) continue;',
+          '        let dec;',
+          '        try {',
+          '          dec = decodeURIComponent(seg);',
+          '        } catch {',
+          "          return deny(400, 'Malformed path encoding');",
+          '        }',
+          "        if (dec === '.') continue;",
+          "        if (!dec || dec === '..' || CONTROL_CHAR_RE.test(dec) || dec.includes('/') || dec.includes('\\\\')) {",
+          "          return deny(403, 'Invalid web asset path');",
+          '        }',
+          '        decodedSegs.push(dec);',
+          '      }',
+          "      if (decodedSegs.length === 0) return deny(403, 'Invalid web asset path');",
+        ].join('\n'),
+        [
+          '      for (const seg of rawSegs) {',
+          "        if (!seg) return deny(403, 'Invalid web asset path');",
+          '        let dec;',
+          '        try {',
+          '          dec = decodeURIComponent(seg);',
+          '        } catch {',
+          "          return deny(400, 'Malformed path encoding');",
+          '        }',
+          "        if (!dec || dec === '.' || dec === '..' || CONTROL_CHAR_RE.test(dec) || dec.includes('/') || dec.includes('\\\\')) {",
+          "          return deny(403, 'Invalid web asset path');",
+          '        }',
+          '        decodedSegs.push(dec);',
+          '      }',
         ].join('\n')
       );
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), v1_1MediaStream, 'utf8');
@@ -696,6 +772,10 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
       '  function attachFx(bgCanvas) {',
       "      if (!bgCanvas || rt.mediaTag === 'IMG' || rt.mediaTag === 'VIDEO' || rt.mediaTag === 'IFRAME') { releaseFxCanvas(); return; }",
       '  }',
+      '  function syncHoleAvoidance(hole, prev) {',
+      '      if (hole) applyCssVars();',
+      "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();",
+      '  }',
       '  return {',
       '    skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx,',
       '      syncProceduralState, ensureSplitCurtain, unmountSplitCurtain, setSplit, syncVideoPlayback,',
@@ -703,6 +783,10 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
       '}',
     ].join('\n');
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), v1_1Dom, 'utf8');
+
+    const v1_1Selection = fs.readFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), 'utf8')
+      .replace('payload.allowScenePreviewFallback !== false', 'payload.allowScenePreviewFallback === true');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), v1_1Selection, 'utf8');
 
     const v1_1Rt = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), 'utf8')
       .replace(', webSoftPaused: false, webYieldTimer: null,', ',')
@@ -717,24 +801,44 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
       .replace(", ['ag-prism-active-conv', onRouteChange]", '');
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), v1_1Rt, 'utf8');
 
-    // Run patcher: upgrades ONLY those 4 files cleanly without duplicating code or clobbering backup
+    const v1_1Service = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), 'utf8')
+      .replace(/\n    if \(\n      \(act === 'select-steam'[\s\S]*?return res;\n    \}/, '');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), v1_1Service, 'utf8');
+
+    // Run patcher: upgrades ONLY those 7 files cleanly without duplicating code or clobbering backup
     const up = patchWallpaperMachine({ prismDir: dir });
     assert.equal(up.ok, true);
     assert.deepEqual(up.patchedFiles.map((p) => p.file).sort(), [
+      'vendor/wallpaper/media-security.mjs',
       'vendor/wallpaper/media-stream.mjs',
       'vendor/wallpaper/optics-css.js',
       'vendor/wallpaper/runtime-dom.js',
+      'vendor/wallpaper/steam-selection.mjs',
       'vendor/wallpaper/wallpaper-runtime.js',
+      'vendor/wallpaper/wallpaper-service.mjs',
     ]);
-    assert.equal(up.alreadyPatchedFiles.length, 17);
+    assert.equal(up.alreadyPatchedFiles.length, 14);
 
-    // Ensure no duplicate buildWebEntryShimHtml or iframe CSS rules
+    // Ensure no duplicate functions and all 4 new fixes are present
+    const secAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), 'utf8');
+    assert.equal(secAfter.match(/export function validateWebWallpaperAssetPath/g)?.length, 1);
+    assert.ok(secAfter.includes("const rawParts = relNorm.split('/');"));
     const msAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8');
     assert.equal(msAfter.match(/export function buildWebEntryShimHtml/g)?.length, 1);
     assert.ok(msAfter.includes('ag-wp-vis'));
+    assert.ok(msAfter.includes('wasm-unsafe-eval'));
+    assert.ok(msAfter.includes('crossOrigin'));
+    assert.ok(msAfter.includes('if (decodedSegs.length === 0) return deny(403'));
     const cssAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8');
     assert.equal(cssAfter.match(/iframe\.ag-prism-wp-media/g)?.length, 1);
     assert.ok(cssAfter.includes('contain:strict'));
+    const domAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), 'utf8');
+    assert.ok(domAfter.includes("rt.mediaTag === 'IFRAME' && doc.hidden === true && isPaused()"));
+    assert.ok(domAfter.includes('if (prev === true) syncVideoPlayback();'));
+    const selAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), 'utf8');
+    assert.ok(selAfter.includes('payload.allowScenePreviewFallback !== false'));
+    const svcAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), 'utf8');
+    assert.ok(svcAfter.includes('input._fromWmFollower !== true'));
 
     // Idempotent on re-run
     const idem = patchWallpaperMachine({ prismDir: dir });
@@ -742,6 +846,165 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
     assert.equal(idem.alreadyPatchedFiles.length, 21);
 
     // Unpatch restores all 21 original upstream files byte-for-byte
+    unpatchWallpaperMachine({ prismDir: dir });
+    for (const spec of WALLPAPER_HOOK_SPECS) {
+      assert.equal(fs.readFileSync(path.join(dir, spec.relPath), 'utf8'), files[spec.relPath]);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('patchWallpaperMachine upgrades v1.2 Scheme 2 install in place without overwriting backup', () => {
+  const { dir, files } = makeMockPrismDir({ withCh27Constants: true });
+  try {
+    patchWallpaperMachine({ prismDir: dir });
+
+    // Revert the 5 files changed in v1.3 back to exact v1.2 Scheme 2 state
+    const v1_2Sec = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), 'utf8')
+      .replace(
+        [
+          "  const rawParts = relNorm.split('/');",
+          '  const parts = [];',
+          '  for (const seg of rawParts) {',
+          "    if (seg === '..') {",
+          "      return { ok: false, code: 'path-outside-root', error: 'Web asset path traversal is not allowed' };",
+          '    }',
+          "    if (!seg || seg === '.') continue;",
+          '    parts.push(seg);',
+          '  }',
+          '  if (parts.length === 0) {',
+          "    return { ok: false, code: 'invalid-path', error: 'Web asset path is empty' };",
+          '  }',
+          '',
+          "  const normRel = parts.join('/');",
+          '  const ext = path.extname(normRel).toLowerCase();',
+        ].join('\n'),
+        [
+          "  const parts = relNorm.split('/');",
+          '  if (parts.length === 0) {',
+          "    return { ok: false, code: 'invalid-path', error: 'Web asset path is empty' };",
+          '  }',
+          '  for (const seg of parts) {',
+          "    if (!seg || seg === '.') {",
+          "      return { ok: false, code: 'invalid-path', error: 'Web asset path contains empty or dot segment' };",
+          '    }',
+          "    if (seg === '..') {",
+          "      return { ok: false, code: 'path-outside-root', error: 'Web asset path traversal is not allowed' };",
+          '    }',
+          '  }',
+          '',
+          '  const ext = path.extname(relNorm).toLowerCase();',
+        ].join('\n')
+      );
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), v1_2Sec, 'utf8');
+
+    const v1_2Stream = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8')
+      .replace(/\n    'try\{var NI=window\.Image[\s\S]*?catch\(_s\)\{\}' \+/, '')
+      .replace("'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src http://127.0.0.1:${port} 'unsafe-inline' blob:;", "'unsafe-eval' blob:; style-src http://127.0.0.1:${port} 'unsafe-inline';")
+      .replace(
+        [
+          '      for (const seg of rawSegs) {',
+          '        if (!seg) continue;',
+          '        let dec;',
+          '        try {',
+          '          dec = decodeURIComponent(seg);',
+          '        } catch {',
+          "          return deny(400, 'Malformed path encoding');",
+          '        }',
+          "        if (dec === '.') continue;",
+          "        if (!dec || dec === '..' || CONTROL_CHAR_RE.test(dec) || dec.includes('/') || dec.includes('\\\\')) {",
+          "          return deny(403, 'Invalid web asset path');",
+          '        }',
+          '        decodedSegs.push(dec);',
+          '      }',
+          "      if (decodedSegs.length === 0) return deny(403, 'Invalid web asset path');",
+        ].join('\n'),
+        [
+          '      for (const seg of rawSegs) {',
+          "        if (!seg) return deny(403, 'Invalid web asset path');",
+          '        let dec;',
+          '        try {',
+          '          dec = decodeURIComponent(seg);',
+          '        } catch {',
+          "          return deny(400, 'Malformed path encoding');",
+          '        }',
+          "        if (!dec || dec === '.' || dec === '..' || CONTROL_CHAR_RE.test(dec) || dec.includes('/') || dec.includes('\\\\')) {",
+          "          return deny(403, 'Invalid web asset path');",
+          '        }',
+          '        decodedSegs.push(dec);',
+          '      }',
+        ].join('\n')
+      );
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), v1_2Stream, 'utf8');
+
+    const v1_2Dom = fs.readFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), 'utf8')
+      .replace(
+        [
+          '            if (doc.hidden === true) {',
+          '              if (!rt.webSuspended && !rt.webSuspendTimer) {',
+          '                rt.webSuspendTimer = setTimeout(() => {',
+          '                  rt.webSuspendTimer = null;',
+          "                  if (!rt.destroyed && rt.mediaEl && rt.mediaTag === 'IFRAME' && doc.hidden === true && isPaused()) {",
+          '                    rt.webSuspended = true;',
+          '                    rt.webSoftPaused = !1;',
+          "                    try { if (rt.mediaEl.src !== 'about:blank') rt.mediaEl.src = 'about:blank'; } catch {}",
+          '                  }',
+          '                }, 30000);',
+          '              }',
+          '            } else if (rt.webSuspendTimer) {',
+          '              try { clearTimeout(rt.webSuspendTimer); } catch {}',
+          '              rt.webSuspendTimer = null;',
+          '            }',
+        ].join('\n'),
+        [
+          '            if (!rt.webSuspended && !rt.webSuspendTimer) {',
+          '              const graceMs = (doc.hidden === true || isHole()) ? 15000 : 20000;',
+          '              rt.webSuspendTimer = setTimeout(() => {',
+          '                rt.webSuspendTimer = null;',
+          "                if (!rt.destroyed && rt.mediaEl && rt.mediaTag === 'IFRAME' && isPaused()) {",
+          '                  rt.webSuspended = true;',
+          '                  rt.webSoftPaused = !1;',
+          "                  try { if (rt.mediaEl.src !== 'about:blank') rt.mediaEl.src = 'about:blank'; } catch {}",
+          '                }',
+          '              }, graceMs);',
+          '            }',
+        ].join('\n')
+      )
+      .replace(
+        [
+          '      else {',
+          '        if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();',
+          '        if (prev === true) syncVideoPlayback();',
+          '      }',
+        ].join('\n'),
+        "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();"
+      );
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), v1_2Dom, 'utf8');
+
+    const v1_2Sel = fs.readFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), 'utf8')
+      .replace('payload.allowScenePreviewFallback !== false', 'payload.allowScenePreviewFallback === true');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), v1_2Sel, 'utf8');
+
+    const v1_2Svc = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), 'utf8')
+      .replace(/\n    if \(\n      \(act === 'select-steam'[\s\S]*?return res;\n    \}/, '');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), v1_2Svc, 'utf8');
+
+    const up = patchWallpaperMachine({ prismDir: dir });
+    assert.equal(up.ok, true);
+    assert.deepEqual(up.patchedFiles.map((p) => p.file).sort(), [
+      'vendor/wallpaper/media-security.mjs',
+      'vendor/wallpaper/media-stream.mjs',
+      'vendor/wallpaper/runtime-dom.js',
+      'vendor/wallpaper/steam-selection.mjs',
+      'vendor/wallpaper/wallpaper-service.mjs',
+    ]);
+    assert.equal(up.alreadyPatchedFiles.length, 16);
+
+    const idem = patchWallpaperMachine({ prismDir: dir });
+    assert.equal(idem.patchedFiles.length, 0);
+    assert.equal(idem.alreadyPatchedFiles.length, 21);
+
     unpatchWallpaperMachine({ prismDir: dir });
     for (const spec of WALLPAPER_HOOK_SPECS) {
       assert.equal(fs.readFileSync(path.join(dir, spec.relPath), 'utf8'), files[spec.relPath]);
