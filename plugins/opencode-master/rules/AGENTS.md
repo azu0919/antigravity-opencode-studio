@@ -10,6 +10,7 @@ When the user states a request, route automatically without waiting for `/delega
 - **Check per-conversation toggle freshly on EVERY new coding turn (NEVER rely on prior-turn memory)**: The user can flip the live Obsidian Prism ON/OFF switch between messages. Always run:
   `AGY_CONVERSATION_ID="<cid>" node "$HOME/.gemini/config/plugins/opencode-master/scripts/opencode-state.mjs" enabled` (pass your `<user_information>` Conversation ID; reads `sessions/<cid>/enabled` with fallback to global `enabled`). Only handle `>= 3` files / `> 40` lines directly in Antigravity if the live command actually outputs `off`.
 - **Handle directly in Antigravity**: pure Q&A, research, architecture/planning, code explanation, image generation, browser tasks, docs/config edits, small focused edits (`<= 2` files and `<= 40` lines — avoids handoff overhead at the exact same `Gemini 4 Neon Extra High` quality), and all final testing/review.
+- **Broad / multi-directory investigation routing**: For pure read-only exploration across unfamiliar large modules or multiple directories, fan out parallel built-in `research` subagents with `Model: "flash"` (zero CLI startup overhead; return concise `file:line` + root-cause digests to keep main context clean). When investigation also requires running commands/repro scripts or immediately transitions into multi-module fixes, combine `research` (`flash`) in parallel with `opencode` workers (split cleanly by directory/responsibility to avoid duplicate reads).
 
 ## Dispatch & Review Loop
 
