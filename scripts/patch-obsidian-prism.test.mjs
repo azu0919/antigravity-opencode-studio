@@ -210,7 +210,7 @@ test('patchObsidianPrism upgrades v1.1 patched ui-runtime.js in place without ov
   }
 });
 
-test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3-action and 4-action sets to 5 actions in place without overwriting backup', () => {
+test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3-action, 4-action, and 5-action sets to 6 actions in place without overwriting backup', () => {
   const { dir, originals } = makeMockPrismDir();
   try {
     patchObsidianPrism({ prismDir: dir });
@@ -239,6 +239,7 @@ test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3-action 
     for (const legacyActions of [
       ['get-status', 'set-enabled', 'set-model'],
       ['get-status', 'set-enabled', 'set-model', 'get-session-stream'],
+      ['get-status', 'set-enabled', 'set-model', 'get-session-stream', 'stop-task'],
     ]) {
       fs.writeFileSync(constantsPath, makeLegacyConstants(legacyActions), 'utf8');
 
@@ -253,6 +254,7 @@ test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3-action 
       assert.match(updatedContent, /'set-model'/);
       assert.match(updatedContent, /'get-session-stream'/);
       assert.match(updatedContent, /'stop-task'/);
+      assert.match(updatedContent, /'steer-task'/);
       assert.equal(updatedContent.match(/OPENCODE_STUDIO_ALLOWED_ACTIONS/g)?.length, 1);
 
       // Backup must still preserve original upstream content

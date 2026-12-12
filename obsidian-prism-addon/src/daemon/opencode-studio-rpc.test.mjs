@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -2124,5 +2125,334 @@ test('getSessionStream prioritizes newest 3 uncached reasoning items and exposes
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function makeFakeChild(pid) {
+  const child = new EventEmitter();
+  child.pid = pid;
+  child.stderr = new EventEmitter();
+  child.unrefCalled = false;
+  child.unref = () => {
+    child.unrefCalled = true;
+  };
+  return child;
+}
+
+test('steerTask rejects invalid sessionId, empty/oversized instruction, cross-conversation session, and missing directory', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  const workDir = path.join(dir, 'repo-steer-val');
+  fs.writeFileSync(fakeDb, '');
+  fs.mkdirSync(workDir, { recursive: true });
+  const clock = 1_750_000_100_000;
+
+  try {
+    const rowsById = {
+      ses_other_1: {
+        id: 'ses_other_1',
+        title: '[cid:conv_other] Other conversation task',
+        directory: workDir,
+        model: 'google-ai-plan/gemini-4-neon',
+        time_created: clock - 10_000,
+        time_updated: clock - 1_000,
+        time_busy: clock - 5_000,
+        time_idle: 0,
+        idle_outcome: '',
+      },
+      ses_nodir_1: {
+        id: 'ses_nodir_1',
+        title: '[cid:conv_st1] Missing dir task',
+        directory: path.join(dir, 'does-not-exist'),
+        model: 'google-ai-plan/gemini-4-neon',
+        time_created: clock - 10_000,
+        time_updated: clock - 1_000,
+        time_busy: clock - 5_000,
+        time_idle: 0,
+        idle_outcome: '',
+      },
+    };
+    let spawnCount = 0;
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      sqliteExecFile: async (_bin, args) => {
+        const sql = args[args.length - 1];
+        const m = /id = '([^']+)'/.exec(sql);
+        const row = m ? rowsById[m[1]] : null;
+        return { stdout: JSON.stringify(row ? [row] : []), stderr: '' };
+      },
+      spawnProcess: () => {
+        spawnCount += 1;
+        return makeFakeChild(55001);
+      },
+    });
+
+    assert.deepEqual(await svc.steerTask({ sessionId: '', instruction: 'fix it' }), {
+      ok: false,
+      error: 'invalid_session_id',
+    });
+    assert.deepEqual(await svc.steerTask({ sessionId: "ses_1' OR 1=1", instruction: 'fix it' }), {
+      ok: false,
+      error: 'invalid_session_id',
+    });
+    assert.deepEqual(await svc.steerTask({ sessionId: 'ses_other_1', instruction: '  \0  ' }), {
+      ok: false,
+      error: 'invalid_instruction',
+    });
+    assert.deepEqual(await svc.steerTask({ sessionId: 'ses_other_1', instruction: 'x'.repeat(1201) }), {
+      ok: false,
+      error: 'invalid_instruction',
+    });
+    assert.deepEqual(
+      await svc.steerTask({ conversationId: 'conv_st1_full', sessionId: 'ses_other_1', instruction: 'continue' }),
+      { ok: false, error: 'session_not_found' }
+    );
+    assert.deepEqual(
+      await svc.steerTask({ conversationId: 'conv_st1_full', sessionId: 'ses_nodir_1', instruction: 'continue' }),
+      { ok: false, error: 'invalid_session_directory' }
+    );
+    assert.equal(spawnCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('steerTask stops running OpenCode PID first, spawns resumed session, writes collab state, and resets state on exit without clobbering newer PIDs', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  const workDir = path.join(dir, 'repo-steer-ok');
+  fs.writeFileSync(fakeDb, '');
+  fs.mkdirSync(workDir, { recursive: true });
+  let clock = 1_750_000_200_000;
+  const cid = 'conv_steer_1';
+  const sessionStateDir = path.join(dir, 'sessions', cid);
+  fs.mkdirSync(sessionStateDir, { recursive: true });
+
+  try {
+    writeOpenCodeModel({ modelId: 'gemini-4-hydrogen', effort: 'high' }, dir, cid);
+    fs.writeFileSync(
+      path.join(sessionStateDir, 'state.json'),
+      JSON.stringify({
+        conversationId: cid,
+        status: 'collab',
+        task: 'Old task',
+        model: 'google-ai-plan/gemini-4-neon#xhigh',
+        cwd: workDir,
+        startedAt: clock - 5000,
+        pid: 41010,
+        updatedAt: clock - 1000,
+        jobs: [],
+      }),
+      'utf8'
+    );
+
+    const events = [];
+    let oldPidChecksAfterKill = 0;
+    let oldPidKilled = false;
+    const sleepCalls = [];
+    const spawnCalls = [];
+    const spawnedChildren = [];
+    const nextPids = [42001, 42002, 42003];
+
+    const sessionRow = {
+      id: 'ses_steer_1',
+      title: '[cid:conv_ste] Fix auth middleware',
+      directory: workDir,
+      model: 'google-ai-plan/gemini-4-neon',
+      time_created: clock - 20_000,
+      time_updated: clock - 1_000,
+      time_busy: clock - 15_000,
+      time_idle: 0,
+      idle_outcome: '',
+    };
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      homedir: () => '/Users/tester',
+      existsSync: (p) => p === fakeDb || p === workDir || p === '/opt/homebrew/bin/opencode',
+      isPidAlive: (pid) => {
+        if (pid === 41010) {
+          if (!oldPidKilled) return true;
+          oldPidChecksAfterKill += 1;
+          return oldPidChecksAfterKill <= 2;
+        }
+        return false;
+      },
+      verifyPidCommand: async (pid) => (pid === 41010 ? '/opt/homebrew/bin/opencode run --auto' : ''),
+      killPid: (pid, sig) => {
+        events.push(`kill:${pid}:${sig}`);
+        if (pid === 41010) oldPidKilled = true;
+      },
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      sqliteExecFile: async () => ({ stdout: JSON.stringify([sessionRow]), stderr: '' }),
+      spawnProcess: (bin, args, opts) => {
+        events.push(`spawn:${bin}`);
+        spawnCalls.push({ bin, args, opts });
+        const child = makeFakeChild(nextPids.shift());
+        spawnedChildren.push(child);
+        return child;
+      },
+    });
+
+    // 1. Stops active PID, waits for exit, spawns resumed session in session.directory, writes collab state
+    const res1 = await svc.steerTask({
+      conversationId: cid,
+      sessionId: 'ses_steer_1',
+      instruction: '  Focus on token refresh\0 and add test  ',
+    });
+    assert.deepEqual(res1, { ok: true, steered: true, pid: 42001, sessionId: 'ses_steer_1' });
+    assert.deepEqual(events, ['kill:41010:SIGTERM', 'spawn:/opt/homebrew/bin/opencode']);
+    assert.equal(sleepCalls.length, 2);
+    assert.deepEqual(spawnCalls[0], {
+      bin: '/opt/homebrew/bin/opencode',
+      args: [
+        'run',
+        '--auto',
+        '-m',
+        'google-ai-plan/gemini-4-hydrogen#high',
+        '--session',
+        'ses_steer_1',
+        'Focus on token refresh and add test',
+      ],
+      opts: { cwd: workDir, stdio: ['ignore', 'ignore', 'pipe'] },
+    });
+    assert.equal(spawnedChildren[0].unrefCalled, true);
+
+    const st1 = readOpenCodeState(dir, cid);
+    assert.equal(st1.status, 'collab');
+    assert.equal(st1.pid, 42001);
+    assert.equal(st1.task, 'Fix auth middleware');
+    assert.equal(st1.model, 'google-ai-plan/gemini-4-hydrogen#high');
+    assert.equal(st1.cwd, workDir);
+    assert.equal(st1.lastError, '');
+
+    // 2. Child exits with 429 on stderr -> resets state.json to idle with quota_429
+    clock += 500;
+    spawnedChildren[0].stderr.emit('data', Buffer.from('HTTP 429 rate limit exceeded'));
+    spawnedChildren[0].emit('exit', 1);
+    const stAfter429 = readOpenCodeState(dir, cid);
+    assert.equal(stAfter429.status, 'idle');
+    assert.equal(stAfter429.pid, null);
+    assert.equal(stAfter429.lastError, 'quota_429');
+    assert.equal(stAfter429.updatedAt, clock);
+
+    // 3. Second steer followed by third steer -> old child exit MUST NOT clobber newer PID state
+    clock += 500;
+    const res2 = await svc.steerTask({
+      conversationId: cid,
+      sessionId: 'ses_steer_1',
+      instruction: 'Second pass',
+    });
+    assert.equal(res2.pid, 42002);
+
+    clock += 500;
+    const res3 = await svc.steerTask({
+      conversationId: cid,
+      sessionId: 'ses_steer_1',
+      instruction: 'Third pass',
+    });
+    assert.equal(res3.pid, 42003);
+
+    // Old child (42002) exits late; state must still belong to 42003
+    spawnedChildren[1].emit('exit', 1);
+    const stStill3 = readOpenCodeState(dir, cid);
+    assert.equal(stStill3.status, 'collab');
+    assert.equal(stStill3.pid, 42003);
+
+    // Current child (42003) exits cleanly (code 0) -> resets to idle with empty lastError
+    clock += 500;
+    spawnedChildren[2].emit('exit', 0);
+    const stFinal = readOpenCodeState(dir, cid);
+    assert.equal(stFinal.status, 'idle');
+    assert.equal(stFinal.pid, null);
+    assert.equal(stFinal.lastError, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleOpenCodeStudioBinding handles steer-task, returns status + steered metadata, and broadcasts refresh on success only', async () => {
+  const steerCalls = [];
+  let nextSteerResult = { ok: true, steered: true, pid: 45123, sessionId: 'ses_steer_rpc' };
+  const svc = {
+    async steerTask(args) {
+      steerCalls.push(args);
+      return nextSteerResult;
+    },
+    async getStatus({ conversationId }) {
+      return { ok: true, conversationId, opencodeRunning: true, status: 'collab' };
+    },
+  };
+
+  const evals = [];
+  const sendFireAndForgetEval = async (session, expr, ctxId) => {
+    evals.push({ sessionId: session.id, expr, ctxId });
+  };
+  const entryA = { session: { id: 'A', closed: false }, sidebarDocument: 1 };
+  const entryB = { session: { id: 'B', closed: false }, sidebarDocument: 1 };
+  const rpc = {
+    getCdp: () => ({ readConfig: () => ({ opencodeStudio: 'on' }), shouldEnableOpenCodeStudio: () => true }),
+    sessionRegistry: { sessions: new Map([['A', entryA], ['B', entryB]]) },
+  };
+
+  const okRes = await handleOpenCodeStudioBinding(
+    rpc,
+    entryA,
+    JSON.stringify({
+      id: 301,
+      action: 'steer-task',
+      payload: { conversationId: 'conv_steer_rpc', sessionId: 'ses_steer_rpc', instruction: 'Add unit tests' },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      resolveTrustedBroadcastContextId: () => ({ ok: true, contextId: 20 }),
+      sendFireAndForgetEval,
+      service: svc,
+    }
+  );
+  assert.deepEqual(steerCalls[0], {
+    conversationId: 'conv_steer_rpc',
+    sessionId: 'ses_steer_rpc',
+    instruction: 'Add unit tests',
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.steered, true);
+  assert.equal(okRes.pid, 45123);
+  assert.equal(okRes.sessionId, 'ses_steer_rpc');
+  assert.equal(okRes.opencodeRunning, true);
+  assert.equal(evals.length, 2);
+  assert.equal(evals[1].sessionId, 'B');
+  assert.match(evals[1].expr, /"conversationId":"conv_steer_rpc"/);
+  assert.match(evals[1].expr, /"refresh":true/);
+
+  // Failure returns error and does not broadcast
+  evals.length = 0;
+  nextSteerResult = { ok: false, error: 'invalid_instruction' };
+  const errRes = await handleOpenCodeStudioBinding(
+    rpc,
+    entryA,
+    JSON.stringify({
+      id: 302,
+      action: 'steer-task',
+      payload: { conversationId: 'conv_steer_rpc', sessionId: 'ses_steer_rpc', instruction: '' },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      resolveTrustedBroadcastContextId: () => ({ ok: true, contextId: 20 }),
+      sendFireAndForgetEval,
+      service: svc,
+    }
+  );
+  assert.deepEqual(errRes, { ok: false, error: 'invalid_instruction' });
+  assert.equal(evals.length, 1);
+  assert.equal(evals[0].sessionId, 'A');
 });
 

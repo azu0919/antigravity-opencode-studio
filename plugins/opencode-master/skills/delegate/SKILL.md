@@ -33,10 +33,12 @@ Detailed procedure for dispatching coding work to OpenCode (automatically via `o
 
 - Verify `which opencode` and `opencode auth list` if unsure; if unauthenticated, ask the user to run `opencode auth login` (official **Google AI Ultra**).
 - Read this conversation's selected model dynamically via `opencode-state.mjs model` (defaults to **`google-ai-plan/gemini-4-neon#xhigh`**). Never downgrade unless requested.
-- **Parallel fan-out (2+ independent repos/modules, OR large backend + frontend split with disjoint file scopes)**: Write per-job briefs (define the shared RPC/API contract explicitly so both workers code against the same schema) + `/tmp/delegate-batch-<slug>.json` (`{ "task", "concurrency": 3, "jobs": [{ "name", "cwd", "brief", "worktree": false }] }`) and run:
+- **Parallel fan-out (2+ independent repos/modules, OR large backend + frontend split with disjoint file scopes)**: Write per-job briefs (define the shared RPC/API contract explicitly so both workers code against the same schema) + `/tmp/delegate-batch-<slug>.json` (`{ "task", "concurrency": 3, "jobs": [{ "name", "cwd", "brief", "tier": "high", "worktree": false }] }`) and run:
   ```bash
-  AGY_CONVERSATION_ID="<your Conversation ID>" node "$HOME/.gemini/config/plugins/opencode-master/scripts/opencode-parallel.mjs" --manifest /tmp/delegate-batch-<slug>.json
+  AGY_CONVERSATION_ID="<your Conversation ID>" node "$HOME/.gemini/config/plugins/opencode-master/scripts/opencode-parallel.mjs" --manifest /tmp/delegate-batch-<slug>.json [--idle-timeout-sec 240]
   ```
+  - Optional per-job `"tier"`: `"high"` (routine docs/tests/UI), `"fast"` (`#medium`), or `"xhigh"` (default for complex/core tasks; explicit `"model"` overrides `"tier"`).
+  - Idle timeout (`--idle-timeout-sec`, default `240`s) resets on every stdout/stderr chunk so active workers aren't prematurely cut off at 600s (safety ceiling `--max-wall-sec`, default `1800`s).
 - **Single job** (`NotificationTimeoutSeconds: 180`+, reusing warm `opencode service`, tagging `--title` with `$TAG`):
   ```bash
   export AGY_CONVERSATION_ID="<your Conversation ID>"

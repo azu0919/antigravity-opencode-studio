@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile as nodeExecFile } from 'node:child_process';
+import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
 import { sanitizeSecretText } from '../../sidecars/daemon/redact.mjs';
 import {
   OPENCODE_STUDIO_MAX_PAYLOAD,
@@ -46,6 +46,11 @@ const STATE_JOBS_MAX = 20;
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
 const CID_TAG_RE = /\[cid:([a-zA-Z0-9_-]{6,16})\]/i;
 const OPENCODE_PROCESS_CMD_RE = /\bopencode\b|opencode-parallel\.mjs/i;
+const STEER_INSTRUCTION_MAX_CHARS = 1200;
+const STEER_STDERR_MAX_BYTES = 4096;
+const STEER_STOP_WAIT_MS = 800;
+const STEER_STOP_POLL_MS = 80;
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function sanitizeConversationId(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
@@ -1215,6 +1220,8 @@ export function createOpenCodeStudioService({
   stateDir = DEFAULT_STATE_DIR,
   now = Date.now,
   execFile = execFileAsync,
+  spawnProcess = nodeSpawn,
+  sleep = defaultSleep,
   isPidAlive = defaultIsPidAlive,
   verifyPidCommand,
   killPid = defaultKillPid,
@@ -1305,6 +1312,15 @@ export function createOpenCodeStudioService({
   const effectiveVerifyPidCommand =
     typeof verifyPidCommand === 'function' ? verifyPidCommand : defaultVerifyPidCommand;
   const effectiveKillPid = typeof killPid === 'function' ? killPid : defaultKillPid;
+  const effectiveSpawnProcess = typeof spawnProcess === 'function' ? spawnProcess : nodeSpawn;
+  const effectiveSleep = typeof sleep === 'function' ? sleep : defaultSleep;
+  const safeIsPidAlive = (pid) => {
+    try {
+      return Boolean(isPidAlive(pid));
+    } catch {
+      return false;
+    }
+  };
 
   function resolveSqliteBinary() {
     if (sqliteBin) return sqliteBin;
@@ -1745,6 +1761,222 @@ export function createOpenCodeStudioService({
     return { ok: true, stopped: true, stoppedPids };
   }
 
+  async function steerTask({ conversationId = '', sessionId = '', instruction = '' } = {}) {
+    const safeSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!SESSION_ID_RE.test(safeSessionId)) {
+      return { ok: false, error: 'invalid_session_id' };
+    }
+    if (typeof instruction !== 'string') {
+      return { ok: false, error: 'invalid_instruction' };
+    }
+    const cleanInstruction = instruction.replace(/\0/g, '').trim();
+    if (!cleanInstruction || cleanInstruction.length > STEER_INSTRUCTION_MAX_CHARS) {
+      return { ok: false, error: 'invalid_instruction' };
+    }
+
+    const safeCid = sanitizeConversationId(conversationId);
+    if (!shouldQuerySqlite || !effectiveDbPath) {
+      return { ok: false, error: 'session_not_found' };
+    }
+    let dbExists = false;
+    try {
+      dbExists = Boolean(existsSync(effectiveDbPath));
+    } catch {
+      dbExists = false;
+    }
+    if (!dbExists) {
+      return { ok: false, error: 'session_not_found' };
+    }
+
+    const sqliteBinPath = resolveSqliteBinary();
+    const sessionSql = [
+      'SELECT id, title, directory, model, time_created, time_updated, time_busy, time_idle, idle_outcome',
+      'FROM session_v2',
+      `WHERE id = '${safeSessionId}' AND time_archived IS NULL`,
+      'LIMIT 1;',
+    ].join(' ');
+    let sessionRow = null;
+    try {
+      const sRes = await dbRunner(
+        sqliteBinPath,
+        ['-readonly', '-json', '-cmd', '.timeout 200', effectiveDbPath, sessionSql],
+        { timeout: 1800, maxBuffer: 64 * 1024 }
+      );
+      const sOut = (typeof sRes === 'string' ? sRes : String(sRes?.stdout || '')).trim();
+      if (sOut) {
+        const parsedRows = JSON.parse(sOut);
+        if (Array.isArray(parsedRows) && isPlainObject(parsedRows[0])) {
+          sessionRow = parsedRows[0];
+        }
+      }
+    } catch {
+      return { ok: false, error: 'session_query_failed' };
+    }
+    if (!sessionRow) {
+      return { ok: false, error: 'session_not_found' };
+    }
+
+    const nowMs = now();
+    const state = readOpenCodeState(stateDir, safeCid);
+    if (safeCid) {
+      const hasAlivePid = Boolean(
+        state && (
+          (state.pid && safeIsPidAlive(state.pid)) ||
+          (Array.isArray(state.jobs) && state.jobs.some((j) => j.pid && safeIsPidAlive(j.pid)))
+        )
+      );
+      const stateValid = Boolean(
+        state && (hasAlivePid || (!state.pid && state.updatedAt && nowMs - state.updatedAt <= STALE_NO_PID_MS))
+      );
+      const stateDirWindows = buildStateDirWindows(state, stateValid, nowMs);
+      if (!matchesConversationSession(sessionRow, safeCid, stateDirWindows)) {
+        return { ok: false, error: 'session_not_found' };
+      }
+    }
+
+    const sessionDir = sanitizeShortStr(sessionRow.directory, 240);
+    let dirExists = false;
+    if (sessionDir) {
+      try {
+        dirExists = Boolean(existsSync(sessionDir));
+      } catch {
+        dirExists = false;
+      }
+    }
+    if (!sessionDir || !dirExists) {
+      return { ok: false, error: 'invalid_session_directory' };
+    }
+
+    const hasLiveCandidatePid = Boolean(
+      state && (
+        (Number.isSafeInteger(state.pid) && state.pid > 1 && state.pid !== currentPid && safeIsPidAlive(state.pid)) ||
+        (Array.isArray(state.jobs) &&
+          state.jobs.some(
+            (job) =>
+              job &&
+              job.status === 'running' &&
+              Number.isSafeInteger(job.pid) &&
+              job.pid > 1 &&
+              job.pid !== currentPid &&
+              safeIsPidAlive(job.pid)
+          ))
+      )
+    );
+    if (hasLiveCandidatePid) {
+      const stopRes = await stopTask({ conversationId: safeCid, sessionId: safeSessionId });
+      if (stopRes.stopped && Array.isArray(stopRes.stoppedPids) && stopRes.stoppedPids.length > 0) {
+        const maxSteps = Math.ceil(STEER_STOP_WAIT_MS / STEER_STOP_POLL_MS);
+        for (let step = 0; step < maxSteps; step += 1) {
+          if (!stopRes.stoppedPids.some((p) => safeIsPidAlive(p))) break;
+          await effectiveSleep(STEER_STOP_POLL_MS);
+        }
+      }
+    }
+
+    const modelSpec = readOpenCodeModel(stateDir, safeCid).spec;
+    const bin = resolveOpenCodeBinary({ existsSync, homedir });
+    let child = null;
+    try {
+      child = effectiveSpawnProcess(
+        bin,
+        ['run', '--auto', '-m', modelSpec, '--session', safeSessionId, cleanInstruction],
+        { cwd: sessionDir, stdio: ['ignore', 'ignore', 'pipe'] }
+      );
+    } catch {
+      return { ok: false, error: 'spawn_failed' };
+    }
+    if (!child || !Number.isSafeInteger(child.pid) || child.pid <= 1) {
+      try { child?.once?.('error', () => {}); } catch {}
+      return { ok: false, error: 'spawn_failed' };
+    }
+
+    const childPid = child.pid;
+    try { child.unref?.(); } catch {}
+    try { child.stderr?.unref?.(); } catch {}
+
+    const cleanTitle = cleanStreamText(stripCidTag(sanitizeShortStr(sessionRow.title, 180)), 120, false);
+    const startedAt = now();
+    const nextState = {
+      conversationId: safeCid,
+      status: 'collab',
+      task: cleanTitle || path.basename(sessionDir) || 'OpenCode 纠偏续跑',
+      model: modelSpec,
+      branch: '',
+      cwd: sessionDir,
+      startedAt,
+      pid: childPid,
+      lastError: null,
+      updatedAt: startedAt,
+      jobs: [],
+    };
+    writeOpenCodeState(nextState, stateDir, safeCid);
+    pgrepCache = { checkedAt: 0, running: false, inFlight: null };
+    tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+    streamCache.clear();
+    const scopeKey = safeCid || '__global__';
+    untrackedStartedByCid.delete(scopeKey);
+    dbPromotedByCid.delete(scopeKey);
+
+    let stderrTail = '';
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('data', (chunk) => {
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+        if (!text) return;
+        const redacted = sanitizeSecretText(text);
+        const combined = stderrTail + redacted;
+        stderrTail =
+          combined.length > STEER_STDERR_MAX_BYTES
+            ? combined.slice(-STEER_STDERR_MAX_BYTES)
+            : combined;
+      });
+      if (typeof child.stderr.once === 'function') {
+        child.stderr.once('error', () => {});
+      }
+    }
+
+    let settled = false;
+    const handleChildEnd = (code, err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        const curState = readOpenCodeState(stateDir, safeCid);
+        if (!curState || curState.pid !== childPid) return;
+        const combinedTail = sanitizeSecretText(
+          stderrTail + (err ? `\n${err?.message || String(err)}` : '')
+        );
+        const lastError = /429|quota|rate.?limit/i.test(combinedTail)
+          ? 'quota_429'
+          : (code && code !== 0 ? `exit_${code}` : null);
+        writeOpenCodeState(
+          {
+            conversationId: safeCid || curState.conversationId || '',
+            status: 'idle',
+            task: curState.task || '',
+            model: curState.model || '',
+            branch: curState.branch || '',
+            cwd: curState.cwd || '',
+            startedAt: curState.startedAt || null,
+            pid: null,
+            lastError,
+            updatedAt: now(),
+            jobs: Array.isArray(curState.jobs) ? curState.jobs : [],
+          },
+          stateDir,
+          safeCid
+        );
+        pgrepCache = { checkedAt: 0, running: false, inFlight: null };
+        tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+        streamCache.clear();
+      } catch {}
+    };
+    if (typeof child.once === 'function') {
+      child.once('exit', (code) => handleChildEnd(code, null));
+      child.once('error', (err) => handleChildEnd(1, err));
+    }
+
+    return { ok: true, steered: true, pid: childPid, sessionId: safeSessionId };
+  }
+
   async function attachReasoningTranslations(
     parsedItems,
     { translator, translateMode = 'machine', targetLang = 'zh-CN' } = {}
@@ -2102,6 +2334,7 @@ export function createOpenCodeStudioService({
     setEnabled,
     setModel,
     stopTask,
+    steerTask,
     getSessionStream,
     checkPgrepRunning,
     fetchQuota,
@@ -2258,6 +2491,23 @@ export async function handleOpenCodeStudioBinding(
           ...(await svc.getStatus({ conversationId })),
           stopped: true,
           stoppedPids: stopRes.stoppedPids,
+        };
+      }
+    } else if (action === 'steer-task') {
+      const steerRes = await svc.steerTask({
+        conversationId,
+        sessionId: actionPayload.sessionId,
+        instruction: actionPayload.instruction,
+      });
+      if (!steerRes.ok) {
+        result = steerRes;
+      } else {
+        broadcastPatch = conversationId ? { conversationId, refresh: true } : { refresh: true };
+        result = {
+          ...(await svc.getStatus({ conversationId })),
+          steered: true,
+          pid: steerRes.pid,
+          sessionId: steerRes.sessionId,
         };
       }
     }

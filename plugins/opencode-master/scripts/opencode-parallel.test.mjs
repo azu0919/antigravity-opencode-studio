@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runBatch, buildOpenCodeArgs } from './opencode-parallel.mjs';
+import {
+  runBatch,
+  buildOpenCodeArgs,
+  resolveJobModel,
+  defaultSpawnRunner,
+  parseCliArgs,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_MAX_WALL_MS,
+} from './opencode-parallel.mjs';
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-parallel-test-'));
@@ -167,6 +175,214 @@ test('respects enabled=off toggle and blocks non-google-ai-plan models', async (
     const stB = JSON.parse(fs.readFileSync(path.join(dir, 'sessions', cidB, 'state.json'), 'utf8'));
     assert.equal(stB.conversationId, cidB);
     assert.equal(stB.status, 'idle');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('idle timeout keeps active stdout workers alive past idleTimeoutMs and terminates silent stalls', async () => {
+  assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 240_000);
+  assert.equal(DEFAULT_MAX_WALL_MS, 1_800_000);
+  const cli = parseCliArgs(['--manifest', 'b.json', '--idle-timeout-sec', '180', '--max-wall-sec=900', '--timeout-sec', '600']);
+  assert.equal(cli.idleTimeoutMs, 180_000);
+  assert.equal(cli.maxWallMs, 900_000);
+  assert.equal(cli.timeoutMs, 600_000);
+
+  const dir = makeTmpDir();
+  try {
+    // 1. Active periodic stdout chunks exceed idleTimeoutMs (180ms) and still succeed
+    const activeScript = 'let n = 0; const t = setInterval(() => { console.log("tick-" + (++n)); if (n >= 6) { clearInterval(t); process.exit(0); } }, 50);';
+    const activeRes = await runBatch(
+      { jobs: [{ name: 'active-job', cwd: dir }] },
+      {
+        stateDir: dir,
+        logDir: path.join(dir, 'logs-active'),
+        idleTimeoutMs: 180,
+        maxWallMs: 5000,
+        registerSignals: false,
+        runner: (ctx) =>
+          defaultSpawnRunner({
+            ...ctx,
+            bin: process.execPath,
+            args: ['-e', activeScript],
+          }),
+      }
+    );
+    assert.equal(activeRes.ok, true);
+    assert.equal(activeRes.results[0].status, 'ok');
+    assert.equal(activeRes.results[0].code, 0);
+    assert.equal(activeRes.results[0].error, '');
+    assert.ok(activeRes.results[0].durationMs >= 220, `expected durationMs >= 220, got ${activeRes.results[0].durationMs}`);
+
+    // 2. Silent stall exceeding idleTimeoutMs terminates with error: 'idle_timeout'
+    let stallOutcome = null;
+    const stallRes = await runBatch(
+      { jobs: [{ name: 'stalled-job', cwd: dir }] },
+      {
+        stateDir: dir,
+        logDir: path.join(dir, 'logs-stall'),
+        idleTimeoutMs: 120,
+        maxWallMs: 5000,
+        registerSignals: false,
+        runner: async (ctx) => {
+          stallOutcome = await defaultSpawnRunner({
+            ...ctx,
+            bin: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 5000)'],
+          });
+          return stallOutcome;
+        },
+      }
+    );
+    assert.equal(stallRes.ok, false);
+    assert.equal(stallOutcome.idleTimedOut, true);
+    assert.equal(stallOutcome.error, 'idle_timeout');
+    assert.equal(stallRes.results[0].status, 'idle_timeout');
+    assert.equal(stallRes.results[0].error, 'idle_timeout');
+    assert.equal(stallRes.results[0].code, 124);
+    assert.ok(stallRes.results[0].durationMs < 2000, `expected quick idle cutoff, got ${stallRes.results[0].durationMs}ms`);
+
+    // 3. Safety wall ceiling terminates even when output is active
+    let wallOutcome = null;
+    const wallRes = await runBatch(
+      { jobs: [{ name: 'wall-job', cwd: dir }] },
+      {
+        stateDir: dir,
+        logDir: path.join(dir, 'logs-wall'),
+        idleTimeoutMs: 2000,
+        maxWallMs: 160,
+        registerSignals: false,
+        runner: async (ctx) => {
+          wallOutcome = await defaultSpawnRunner({
+            ...ctx,
+            bin: process.execPath,
+            args: ['-e', 'setInterval(() => console.log("alive"), 30);'],
+          });
+          return wallOutcome;
+        },
+      }
+    );
+    assert.equal(wallRes.ok, false);
+    assert.equal(wallOutcome.idleTimedOut, false);
+    assert.equal(wallOutcome.timedOut, true);
+    assert.equal(wallOutcome.error, 'timeout');
+    assert.equal(wallRes.results[0].status, 'timeout');
+    assert.equal(wallRes.results[0].error, 'timeout');
+    assert.equal(wallRes.results[0].code, 124);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveJobModel derives effort tiers, preserves explicit model, and rejects non-Ultra models', async () => {
+  assert.equal(resolveJobModel({ tier: 'fast' }, 'google-ai-plan/gemini-4-neon#xhigh'), 'google-ai-plan/gemini-4-neon#medium');
+  assert.equal(resolveJobModel({ tier: 'high' }, 'google-ai-plan/gemini-4-neon#xhigh'), 'google-ai-plan/gemini-4-neon#high');
+  assert.equal(resolveJobModel({ tier: 'xhigh' }, 'google-ai-plan/gemini-4-hydrogen#low'), 'google-ai-plan/gemini-4-hydrogen#xhigh');
+  assert.equal(resolveJobModel({ tier: 'high' }, 'google-ai-plan/gemini-4-carbon'), 'google-ai-plan/gemini-4-carbon#high');
+  assert.equal(resolveJobModel({ effort: 'low' }, 'google-ai-plan/gemini-4-neon#xhigh'), 'google-ai-plan/gemini-4-neon#low');
+  assert.equal(
+    resolveJobModel({ model: ' google-ai-plan/gemini-4-carbon#low ', tier: 'fast' }, 'google-ai-plan/gemini-4-neon#xhigh'),
+    'google-ai-plan/gemini-4-carbon#low'
+  );
+  assert.equal(resolveJobModel({ tier: 'high' }, 'google-ai-plan/gemini-3-flash'), 'google-ai-plan/gemini-3-flash');
+  assert.equal(resolveJobModel({}, 'google-ai-plan/gemini-4-neon#xhigh'), 'google-ai-plan/gemini-4-neon#xhigh');
+
+  const tieredArgs = buildOpenCodeArgs({ tier: 'high', prompt: 'Do UI' }, 'google-ai-plan/gemini-4-neon#xhigh');
+  assert.equal(tieredArgs[tieredArgs.indexOf('-m') + 1], 'google-ai-plan/gemini-4-neon#high');
+
+  const dir = makeTmpDir();
+  try {
+    const seenModels = {};
+    const summary = await runBatch(
+      {
+        model: 'google-ai-plan/gemini-4-neon#xhigh',
+        jobs: [
+          { name: 'ui', cwd: dir, tier: 'high' },
+          { name: 'docs', cwd: dir, tier: 'fast' },
+          { name: 'core', cwd: dir, tier: 'xhigh' },
+          { name: 'custom', cwd: dir, tier: 'fast', model: 'google-ai-plan/gemini-4-carbon#low' },
+        ],
+      },
+      {
+        stateDir: dir,
+        logDir: path.join(dir, 'logs-tier'),
+        registerSignals: false,
+        runner: async ({ job, args }) => {
+          seenModels[job.name] = args[args.indexOf('-m') + 1];
+          return { code: 0, durationMs: 5, rateLimited: false, timedOut: false, tail: 'ok' };
+        },
+      }
+    );
+    assert.equal(summary.ok, true);
+    assert.deepEqual(seenModels, {
+      ui: 'google-ai-plan/gemini-4-neon#high',
+      docs: 'google-ai-plan/gemini-4-neon#medium',
+      core: 'google-ai-plan/gemini-4-neon#xhigh',
+      custom: 'google-ai-plan/gemini-4-carbon#low',
+    });
+
+    await assert.rejects(
+      () =>
+        runBatch(
+          { jobs: [{ name: 'bad-explicit', cwd: dir, tier: 'high', model: 'openai/gpt-5' }] },
+          { stateDir: dir, force: true, registerSignals: false }
+        ),
+      /non-Ultra model/
+    );
+
+    await assert.rejects(
+      () =>
+        runBatch(
+          { model: 'openai/gpt-5', jobs: [{ name: 'bad-default', cwd: dir, tier: 'high' }] },
+          { stateDir: dir, force: true, registerSignals: false }
+        ),
+      /non-Ultra model/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writes running job pid into state.json jobs[] and clears it on completion', async () => {
+  const dir = makeTmpDir();
+  const statePath = path.join(dir, 'state.json');
+  try {
+    let spawnedPid = null;
+    let recordedPidWhileRunning = null;
+    let recordedStatusWhileRunning = null;
+
+    const summary = await runBatch(
+      { jobs: [{ name: 'pid-job', cwd: dir }] },
+      {
+        stateDir: dir,
+        logDir: path.join(dir, 'logs-pid'),
+        registerSignals: false,
+        runner: (ctx) =>
+          defaultSpawnRunner({
+            ...ctx,
+            bin: process.execPath,
+            args: ['-e', 'setTimeout(() => process.exit(0), 80);'],
+            onChild: (child) => {
+              ctx.onChild(child);
+              spawnedPid = child.pid;
+              const liveState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+              recordedPidWhileRunning = liveState.jobs?.[0]?.pid ?? null;
+              recordedStatusWhileRunning = liveState.jobs?.[0]?.status ?? null;
+            },
+          }),
+      }
+    );
+
+    assert.equal(summary.ok, true);
+    assert.ok(Number.isSafeInteger(spawnedPid) && spawnedPid > 0);
+    assert.equal(recordedStatusWhileRunning, 'running');
+    assert.equal(recordedPidWhileRunning, spawnedPid);
+
+    const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(finalState.status, 'idle');
+    assert.equal(finalState.pid, null);
+    assert.equal(finalState.jobs[0].status, 'ok');
+    assert.equal(finalState.jobs[0].pid, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
