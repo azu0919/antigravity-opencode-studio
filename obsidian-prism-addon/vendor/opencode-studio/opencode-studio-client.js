@@ -596,6 +596,7 @@
     var measureRaf = 0;
     var terrainRaf = 0;
     var resizeObs = null;
+    var observedEls = new Set();
     var cleanups = [];
     var fallbackStartedAt = 0;
     var lastRobotW = 216;
@@ -697,7 +698,8 @@
             var aLeft = lastCompRect ? lastCompRect.left : r.left;
             var aWidth = lastCompRect ? lastCompRect.width : 0;
             var res = Math.round(r.right - aLeft + 14);
-            if (res <= 0 || (aWidth > 0 && res >= aWidth)) res = 0;
+            if (res <= 0) res = 0;
+            else if (aWidth > 0 && res >= aWidth) res = Math.max(0, Math.round(aWidth) - 1);
             geom = { visible: true, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, anchorLeft: aLeft, anchorWidth: aWidth, reserve: res };
             sig = '1:' + Math.round(res / 4);
           }
@@ -867,10 +869,54 @@
       if (wasVis || lastReportedGeom !== '0') scheduleTerrainNotify(false);
     }
 
+    function syncResizeTargets() {
+      if (!resizeObs || destroyed) return;
+      var want = [];
+      if (doc.documentElement) want.push(doc.documentElement);
+      if (activeCompEl && activeCompEl.isConnected) {
+        want.push(activeCompEl);
+        if (activeCompEl.parentElement) want.push(activeCompEl.parentElement);
+        try {
+          var box = isFn(activeCompEl.closest) ? activeCompEl.closest('[data-testid="agent-input-box"]') : null;
+          if (box) want.push(box);
+        } catch {}
+      }
+      try {
+        var sels = [
+          '[data-testid="aux-pane-split"]',
+          '[data-testid="aux-pane-split"] > div',
+          '[data-testid="sidebar-split"]',
+          '[data-testid="sidebar-split"] > div',
+          '[data-ag-cs-conv-seat="1"]',
+        ];
+        for (var si = 0; si < sels.length; si++) {
+          var nodes = doc.querySelectorAll(sels[si]);
+          for (var ni = 0; ni < nodes.length; ni++) want.push(nodes[ni]);
+        }
+      } catch {}
+      var wantSet = new Set(want);
+      observedEls.forEach(function (el) {
+        if (!wantSet.has(el) || !el.isConnected) {
+          try { resizeObs.unobserve(el); } catch {}
+          observedEls.delete(el);
+        }
+      });
+      wantSet.forEach(function (el) {
+        if (!observedEls.has(el)) {
+          try {
+            resizeObs.observe(el);
+            observedEls.add(el);
+          } catch {}
+        }
+      });
+    }
+
     function measureAndPosition() {
       if (destroyed || !rootEl) return;
+      var prevCompEl = activeCompEl;
       var comp = findActiveComposer();
       activeCompEl = comp ? comp.el : null;
+      if (activeCompEl !== prevCompEl || observedEls.size <= 1) syncResizeTargets();
       if (!comp) {
         hideRoot();
         return;
@@ -886,7 +932,7 @@
         hideRoot();
         return;
       }
-      var robotW = Math.round(Math.min(216, Math.max(148, cRect.width * 0.30)));
+      var robotW = Math.round(Math.min(216, Math.max(cRect.width < 520 ? 120 : 148, cRect.width * 0.30)));
       lastRobotW = robotW;
       lastStripMaxW = Math.floor(cRect.width - robotW - 210);
       var prevCompRect = lastCompRect;
@@ -1578,6 +1624,20 @@
       var fast = Boolean(pollOpts && typeof pollOpts === 'object' && pollOpts.fast);
       if (!state.visible || !activeCompEl || !activeCompEl.isConnected) {
         scheduleMeasure();
+      } else if (!fast) {
+        try {
+          var cr = activeCompEl.getBoundingClientRect();
+          if (
+            !lastCompRect ||
+            !cr ||
+            Math.abs(cr.left - lastCompRect.left) >= 2 ||
+            Math.abs(cr.top - lastCompRect.top) >= 2 ||
+            Math.abs(cr.width - lastCompRect.width) >= 2 ||
+            Math.abs(cr.bottom - lastCompRect.bottom) >= 2
+          ) {
+            scheduleMeasure();
+          }
+        } catch {}
       }
       if (!fast) syncConversationScope(activeCompEl);
       if (pollInFlight) {
@@ -1862,6 +1922,7 @@
         try { resizeObs.disconnect(); } catch {}
         resizeObs = null;
       }
+      observedEls.clear();
       if (rootEl) { try { rootEl.remove(); } catch {} rootEl = null; }
       if (styleEl) { try { styleEl.remove(); } catch {} styleEl = null; }
       els = {};
@@ -1891,11 +1952,13 @@
       };
       if (isFn(win.addEventListener)) {
         win.addEventListener('resize', onResize, { passive: true });
+        win.addEventListener('ag-prism-composer-geom-dirty', onResize);
         win.addEventListener('ag-prism-active-conv', onActiveConv);
         win.addEventListener('popstate', onActiveConv, { passive: true });
         win.addEventListener('hashchange', onActiveConv, { passive: true });
         cleanups.push(function () {
           try { win.removeEventListener('resize', onResize); } catch {}
+          try { win.removeEventListener('ag-prism-composer-geom-dirty', onResize); } catch {}
           try { win.removeEventListener('ag-prism-active-conv', onActiveConv); } catch {}
           try { win.removeEventListener('popstate', onActiveConv); } catch {}
           try { win.removeEventListener('hashchange', onActiveConv); } catch {}
@@ -1915,7 +1978,7 @@
       if (isFn(RO) && doc.documentElement) {
         try {
           resizeObs = new RO(function () { scheduleMeasure(); });
-          resizeObs.observe(doc.documentElement);
+          syncResizeTargets();
         } catch {
           resizeObs = null;
         }
