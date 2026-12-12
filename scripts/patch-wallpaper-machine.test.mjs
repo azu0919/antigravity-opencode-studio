@@ -276,7 +276,10 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       '  function attachFx(bgCanvas) {',
       "      if (!bgCanvas || rt.mediaTag === 'IMG' || rt.mediaTag === 'VIDEO') { releaseFxCanvas(); return; }",
       '  }',
-      '  return { skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx };',
+      '  return {',
+      '    skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx,',
+      '      syncProceduralState, ensureSplitCurtain, unmountSplitCurtain, setSplit, syncVideoPlayback,',
+      '  };',
       '}',
     ].join('\n'),
     'vendor/wallpaper/slot-media-resolver.mjs': [
@@ -379,7 +382,10 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       "        if(wantTag==='VIDEO'){",
       "          if(typeof el.readyState==='number')rt.videoLoadTimer=setTimeout(()=>{if(isCur(el)&&el.readyState<2&&!shouldPauseDynamic())onVF();},VIDEO_LOAD_TIMEOUT_MS);",
       '        }',
-      '  return { rt, wantTag };',
+      '    const onRouteChange = () => { if (alive()) scheduleLayoutRefresh(60); };',
+      '      rt.sceneFollowupTimer = setTimeout(() => { rt.sceneFollowupTimer = null; if (alive()) { refreshLayout(); if (rt.lastLayoutChanged) dom.applyCssVars(); else livingStage.syncMicaLoop?.(); } }, 280);',
+      "    const WIN_EVENTS = [['blur', onWindowBlur], ['focus', onWindowFocus], ['resize', onWindowResize, { passive: true }], ['popstate', onRouteChange], ['hashchange', onRouteChange], ['message', onWindowMessage], ['ag-prism-theme-switch', onThemeSwitch], ['ag-prism-rm-change', onPerfOrRmChange], ['ag-prism-perf-mode-change', onPerfOrRmChange], ['ag-prism-composer-geom-dirty', onComposerGeomDirty]];",
+      '  return { rt, wantTag, WIN_EVENTS };',
       '}',
     ].join('\n'),
     'vendor/wallpaper/wallpaper-service.mjs': [
@@ -489,6 +495,16 @@ test('patchWallpaperMachine dryRun, patch, idempotency, and byte-for-byte unpatc
     assert.match(patchedConstants, /OPENCODE_STUDIO_BINDING/);
     assert.match(patchedConstants, /'scan-steam',\n  'select-steam',\n  'sync-wallpaper-machine',/);
     assert.match(patchedConstants, /'authorize-steam',\n  'select-steam',\n  'sync-wallpaper-machine',/);
+    assert.match(fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8'), /ag-wp-vis/);
+    assert.match(fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8'), /contain:strict/);
+    const patchedDom = fs.readFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), 'utf8');
+    assert.match(patchedDom, /postWebPaused/);
+    assert.match(patchedDom, /yieldWebDuringSwitch,/);
+    const patchedRt = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), 'utf8');
+    assert.match(patchedRt, /webSoftPaused: false, webYieldTimer: null/);
+    assert.match(patchedRt, /dom\.yieldWebDuringSwitch\?\.\(280\)/);
+    assert.match(patchedRt, /dom\.applyCssVars\(\{ batch: true \}\)/);
+    assert.match(patchedRt, /\['ag-prism-active-conv', onRouteChange\]/);
 
     // 3. Second run is 100% idempotent
     const res2 = patchWallpaperMachine({ prismDir: dir });
@@ -557,6 +573,178 @@ test('patchWallpaperMachine fails atomically on anchor mismatch without writing 
         files[spec.relPath],
         `unexpected partial mutation in ${spec.relPath}`
       );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without overwriting backup', () => {
+  const { dir, files } = makeMockPrismDir({ withCh27Constants: true });
+  try {
+    // First apply current patch so all 21 backups contain original upstream files
+    patchWallpaperMachine({ prismDir: dir });
+
+    // Revert the 4 upgraded files to their exact v1.1 Scheme 2 state
+    const v1_1MediaStream = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8')
+      .replace(
+        /export function buildWebEntryShimHtml[\s\S]*?export function parseSingleByteRange\(rangeHeader, fileSize\) \{/,
+        [
+          'export function buildWebEntryShimHtml(rawHtml, defaultProperties) {',
+          "  const html = typeof rawHtml === 'string' ? rawHtml : '';",
+          '  const propsObj = isPlainObject(defaultProperties) ? defaultProperties : {};',
+          '  const safePropsJson = JSON.stringify(propsObj)',
+          "    .replace(/</g, '\\\\u003c')",
+          "    .replace(/>/g, '\\\\u003e')",
+          "    .replace(/\\u2028/g, '\\\\u2028')",
+          "    .replace(/\\u2029/g, '\\\\u2029');",
+          '  const shimScript =',
+          "    '<script>(function(){' +",
+          "    'var mkStore=function(){var m=new Map();return{' +",
+          "    'getItem:function(k){k=String(k);return m.has(k)?m.get(k):null;},' +",
+          "    'setItem:function(k,v){m.set(String(k),String(v));},' +",
+          "    'removeItem:function(k){m.delete(String(k));},' +",
+          "    'clear:function(){m.clear();},' +",
+          "    'key:function(i){var a=Array.from(m.keys());return i>=0&&i<a.length?a[i]:null;},' +",
+          "    'get length(){return m.size;}' +",
+          "    '};};' +",
+          "    '[\"localStorage\",\"sessionStorage\"].forEach(function(n){try{var s=window[n];if(s){s.getItem(\"__wp_probe__\");}}catch(_e){try{Object.defineProperty(window,n,{value:mkStore(),configurable:true});}catch(_e2){}}});' +",
+          "    'window.wallpaperRegisterAudioListener=window.wallpaperRegisterAudioListener||function(){};' +",
+          "    'var PROPS=' + safePropsJson + ';' +",
+          "    'var HAS_PROPS=Object.keys(PROPS).length>0;' +",
+          "    'var appliedGen=null,appliedUser=null;' +",
+          "    'var applyProps=function(){try{document.querySelectorAll(\"video,audio\").forEach(function(m){try{m.muted=true;m.volume=0;}catch(_v){}});}catch(_m){}try{var l=window.wallpaperPropertyListener;if(!l||typeof l!==\"object\")return;' +",
+          "    'if(typeof l.applyGeneralProperties===\"function\"&&l.applyGeneralProperties!==appliedGen){appliedGen=l.applyGeneralProperties;try{appliedGen({fps:30});}catch(_g){}}' +",
+          "    'if(HAS_PROPS&&typeof l.applyUserProperties===\"function\"&&l.applyUserProperties!==appliedUser){appliedUser=l.applyUserProperties;try{appliedUser(PROPS);}catch(_u){}}' +",
+          "    '}catch(_e){}};' +",
+          "    'if(document.readyState===\"loading\"){document.addEventListener(\"DOMContentLoaded\",function(){setTimeout(applyProps,60);},{once:true});}else{setTimeout(applyProps,60);}' +",
+          "    'window.addEventListener(\"load\",function(){applyProps();},{once:true});' +",
+          "    '})();</script>';",
+          '  const headMatch = /<head\\b[^>]*>/i.exec(html);',
+          '  if (headMatch) {',
+          '    const idx = headMatch.index + headMatch[0].length;',
+          '    return html.slice(0, idx) + shimScript + html.slice(idx);',
+          '  }',
+          '  return shimScript + html;',
+          '}',
+          '',
+          'export function buildWebSandboxCsp(port) {',
+          "  return `default-src http://127.0.0.1:${port} data: blob:; script-src http://127.0.0.1:${port} 'unsafe-inline' 'unsafe-eval' blob:; style-src http://127.0.0.1:${port} 'unsafe-inline'; img-src http://127.0.0.1:${port} data: blob:; media-src http://127.0.0.1:${port} data: blob:; font-src http://127.0.0.1:${port} data: blob:; connect-src http://127.0.0.1:${port} data: blob:; worker-src http://127.0.0.1:${port} blob:; object-src 'none'; frame-src 'none'; base-uri http://127.0.0.1:${port}; form-action 'none'`;",
+          '}',
+          '',
+          'export function parseSingleByteRange(rangeHeader, fileSize) {',
+        ].join('\n')
+      );
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), v1_1MediaStream, 'utf8');
+
+    const v1_1Optics = fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8')
+      .replace(';contain:strict', '');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), v1_1Optics, 'utf8');
+
+    const v1_1Dom = [
+      'function createDom(rt, doc, C) {',
+      "  const skipProc = ((rt.mediaTag === 'VIDEO' || rt.mediaTag === 'IFRAME') && rt.renderMode !== 'fallback-builtin');",
+      "  const isVL = rt.mediaTag === 'VIDEO' || rt.mediaTag === 'LIVE_SCENE' || rt.mediaTag === 'IFRAME', x = 1;",
+      '  function applyLifecycle(paused) {',
+      "      if (rt.mediaEl && rt.mediaTag === 'VIDEO') { rt.videoPausedByRule = paused; try { if (paused) rt.mediaEl.pause?.(); else rt.mediaEl.play?.()?.catch?.(() => {}); } catch {} }",
+      '      else {',
+      '        rt.videoPausedByRule = false;',
+      "        if (rt.mediaEl && rt.mediaTag === 'IFRAME') {",
+      '          if (paused) {',
+      '            if (doc.hidden === true || isHole()) {',
+      '              if (rt.webSuspendTimer) { try { clearTimeout(rt.webSuspendTimer); } catch {} rt.webSuspendTimer = null; }',
+      '              rt.webSuspended = true;',
+      "              try { if (rt.mediaEl.src !== 'about:blank') rt.mediaEl.src = 'about:blank'; } catch {}",
+      '            } else if (!rt.webSuspended && !rt.webSuspendTimer) {',
+      '              rt.webSuspendTimer = setTimeout(() => {',
+      '                rt.webSuspendTimer = null;',
+      "                if (!rt.destroyed && rt.mediaEl && rt.mediaTag === 'IFRAME' && isPaused()) {",
+      '                  rt.webSuspended = true;',
+      "                  try { if (rt.mediaEl.src !== 'about:blank') rt.mediaEl.src = 'about:blank'; } catch {}",
+      '                }',
+      '              }, 1500);',
+      '            }',
+      '          } else {',
+      '            if (rt.webSuspendTimer) { try { clearTimeout(rt.webSuspendTimer); } catch {} rt.webSuspendTimer = null; }',
+      '            if (rt.webSuspended && rt.webTargetUrl) {',
+      '              rt.webSuspended = false;',
+      '              try { rt.mediaEl.src = rt.webTargetUrl; } catch {}',
+      '            }',
+      '          }',
+      '        }',
+      '      }',
+      '  }',
+      '    function clearVideoTimers() { for (const t of [rt.videoRetryTimer, rt.videoLoadTimer, rt.videoResampleTimer, rt.webSuspendTimer]) if (t) try { clearTimeout(t); } catch {} rt.videoRetryTimer = rt.videoLoadTimer = rt.videoResampleTimer = rt.webSuspendTimer = null; }',
+      '  function unmountMedia() {',
+      '      if (rt.mediaEl) {',
+      '        {',
+      "          if (rt.mediaTag === 'VIDEO') relVid(rt.mediaEl);",
+      "          else if (rt.mediaTag === 'CANVAS') { try { rt.mediaEl.width = rt.mediaEl.height = 0; } catch {} }",
+      "          else if (rt.mediaTag === 'IFRAME') { try { rt.mediaEl.src = 'about:blank'; } catch {} }",
+      '          rm(rt.mediaEl);',
+      '        }',
+      '      }',
+      "      rt.webSuspended = false; rt.webTargetUrl = '';",
+      '      rm(rt.rawMirrorEl);',
+      '  }',
+      '  function unmountRoot() {',
+      "      try { const o = doc.getElementById?.(C.WALLPAPER_ROOT_ID); if (o) { for (const v of o.querySelectorAll?.('video') || []) relVid(v); for (const f of o.querySelectorAll?.('iframe') || []) { try { f.src = 'about:blank'; } catch {} rm(f); } o.remove?.(); } } catch {}",
+      '  }',
+      '  function ensureRoot(ex) {',
+      "      if (ex) { for (const v of ex.querySelectorAll?.('video') || []) relVid(v); for (const f of ex.querySelectorAll?.('iframe') || []) { try { f.src = 'about:blank'; } catch {} rm(f); } ex.remove?.(); }",
+      '  }',
+      '  function attachFx(bgCanvas) {',
+      "      if (!bgCanvas || rt.mediaTag === 'IMG' || rt.mediaTag === 'VIDEO' || rt.mediaTag === 'IFRAME') { releaseFxCanvas(); return; }",
+      '  }',
+      '  return {',
+      '    skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx,',
+      '      syncProceduralState, ensureSplitCurtain, unmountSplitCurtain, setSplit, syncVideoPlayback,',
+      '  };',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), v1_1Dom, 'utf8');
+
+    const v1_1Rt = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), 'utf8')
+      .replace(', webSoftPaused: false, webYieldTimer: null,', ',')
+      .replace(
+        'const onRouteChange = () => { if (alive()) { dom.yieldWebDuringSwitch?.(280); scheduleLayoutRefresh(90, true); } };',
+        'const onRouteChange = () => { if (alive()) scheduleLayoutRefresh(60); };'
+      )
+      .replace(
+        'dom.applyCssVars({ batch: true })',
+        'dom.applyCssVars()'
+      )
+      .replace(", ['ag-prism-active-conv', onRouteChange]", '');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), v1_1Rt, 'utf8');
+
+    // Run patcher: upgrades ONLY those 4 files cleanly without duplicating code or clobbering backup
+    const up = patchWallpaperMachine({ prismDir: dir });
+    assert.equal(up.ok, true);
+    assert.deepEqual(up.patchedFiles.map((p) => p.file).sort(), [
+      'vendor/wallpaper/media-stream.mjs',
+      'vendor/wallpaper/optics-css.js',
+      'vendor/wallpaper/runtime-dom.js',
+      'vendor/wallpaper/wallpaper-runtime.js',
+    ]);
+    assert.equal(up.alreadyPatchedFiles.length, 17);
+
+    // Ensure no duplicate buildWebEntryShimHtml or iframe CSS rules
+    const msAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8');
+    assert.equal(msAfter.match(/export function buildWebEntryShimHtml/g)?.length, 1);
+    assert.ok(msAfter.includes('ag-wp-vis'));
+    const cssAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8');
+    assert.equal(cssAfter.match(/iframe\.ag-prism-wp-media/g)?.length, 1);
+    assert.ok(cssAfter.includes('contain:strict'));
+
+    // Idempotent on re-run
+    const idem = patchWallpaperMachine({ prismDir: dir });
+    assert.equal(idem.patchedFiles.length, 0);
+    assert.equal(idem.alreadyPatchedFiles.length, 21);
+
+    // Unpatch restores all 21 original upstream files byte-for-byte
+    unpatchWallpaperMachine({ prismDir: dir });
+    for (const spec of WALLPAPER_HOOK_SPECS) {
+      assert.equal(fs.readFileSync(path.join(dir, spec.relPath), 'utf8'), files[spec.relPath]);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

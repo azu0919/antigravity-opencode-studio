@@ -70,7 +70,7 @@
     '@keyframes agOcLedPulse{0%,100%{opacity:1}50%{opacity:0.35}}',
 
     R + ',' + R + ' *,' + R + ' *::before,' + R + ' *::after{box-sizing:border-box}',
-    R + '{position:fixed;z-index:42;display:none;pointer-events:none;background:transparent;border:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--foreground,#e4e4e7);user-select:none}',
+    R + '{position:fixed;z-index:42;display:none;pointer-events:none;contain:layout style;background:transparent;border:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--foreground,#e4e4e7);user-select:none}',
     R + '[data-paused="1"] *,' + R + '[data-paused="1"] *::before,' + R + '[data-paused="1"] *::after{animation-play-state:paused !important}',
 
     R + ' .oc-stage-row{display:flex;align-items:flex-end;gap:8px;position:relative}',
@@ -594,6 +594,7 @@
     var toggleInFlight = false;
     var modelInFlight = false;
     var measureRaf = 0;
+    var terrainRaf = 0;
     var resizeObs = null;
     var cleanups = [];
     var fallbackStartedAt = 0;
@@ -602,8 +603,28 @@
     var lastLiveFeedSig = '';
     var lastTasksPaneSig = '';
     var lastReportedGeom = '';
+    var lastCompRect = null;
+    var lastPos = { vis: false, left: -1, bottom: -1, robotW: -1 };
+    var lastRobotSig = '';
+    var convCache = new Map();
     var activeCompEl = null;
     var reqEpoch = 0;
+
+    function setText(el, val) {
+      if (el && el.textContent !== val) el.textContent = val;
+    }
+    function setAttr(el, k, v) {
+      if (el && el.getAttribute(k) !== v) el.setAttribute(k, v);
+    }
+    function setCls(el, v) {
+      if (el && el.className !== v) el.className = v;
+    }
+    function setDisp(el, v) {
+      if (el && el.style.display !== v) el.style.display = v;
+    }
+    function setStyle(el, k, v) {
+      if (el && el.style[k] !== v) el.style[k] = v;
+    }
 
     var state = {
       conversationId: '',
@@ -633,11 +654,12 @@
     }
 
     function resolveConversationId(compEl) {
-      if (compEl && isFn(compEl.getAttribute)) {
+      var compConnected = compEl && compEl.isConnected !== false;
+      if (compConnected && isFn(compEl.getAttribute)) {
         var cardCid = cleanCid(compEl.getAttribute('data-ag-prism-card-cid'));
         if (cardCid) return cardCid;
       }
-      if (compEl && isFn(compEl.closest)) {
+      if (compConnected && isFn(compEl.closest)) {
         var cv = compEl.closest('[data-testid="conversation-view"]');
         if (cv) {
           var cvCid = cleanCid(cv.getAttribute('data-cascade-id'));
@@ -663,24 +685,57 @@
       return winCid;
     }
 
-    function notifyPetTerrain(force) {
-      if (!win || !isFn(win.dispatchEvent)) return;
+    function publishTerrainGeom(force) {
+      if (!win) return;
+      var geom = { visible: false, left: 0, right: 0, top: 0, bottom: 0, width: 0, anchorLeft: 0, anchorWidth: 0, reserve: 0 };
       var sig = '0';
       if (!destroyed && active && rootEl && state.visible) {
         try {
           var rowEl = els.stageRow || rootEl;
           var r = rowEl.getBoundingClientRect();
-          if (r && r.width > 0) sig = Math.round(r.left / 2) + ':' + Math.round(r.right / 2);
+          if (r && r.width > 10) {
+            var aLeft = lastCompRect ? lastCompRect.left : r.left;
+            var aWidth = lastCompRect ? lastCompRect.width : 0;
+            var res = Math.round(r.right - aLeft + 14);
+            if (res <= 0 || (aWidth > 0 && res >= aWidth)) res = 0;
+            geom = { visible: true, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, anchorLeft: aLeft, anchorWidth: aWidth, reserve: res };
+            sig = '1:' + Math.round(res / 4);
+          }
         } catch {}
       }
+      try { win.__agPrismOcStudioGeom = geom; } catch {}
       if (!force && sig === lastReportedGeom) return;
       lastReportedGeom = sig;
+      if (!isFn(win.dispatchEvent)) return;
       try {
         var ev = typeof CustomEvent === 'function'
-          ? new CustomEvent('ag-prism-oc-studio-geom', { detail: { sig: sig } })
-          : { type: 'ag-prism-oc-studio-geom' };
+          ? new CustomEvent('ag-prism-oc-studio-geom', { detail: { sig: sig, geom: geom } })
+          : { type: 'ag-prism-oc-studio-geom', detail: { sig: sig, geom: geom } };
         win.dispatchEvent(ev);
       } catch {}
+    }
+
+    function scheduleTerrainNotify(force) {
+      if (force || destroyed || !active || !state.visible) {
+        if (terrainRaf) {
+          if (isFn(win.cancelAnimationFrame)) {
+            try { win.cancelAnimationFrame(terrainRaf); } catch {}
+          }
+          terrainRaf = 0;
+        }
+        publishTerrainGeom(force);
+        return;
+      }
+      if (terrainRaf) return;
+      var raf = win.requestAnimationFrame;
+      if (isFn(raf)) {
+        terrainRaf = raf(function () {
+          terrainRaf = 0;
+          publishTerrainGeom(false);
+        });
+      } else {
+        publishTerrainGeom(false);
+      }
     }
 
     function syncConversationScope(compEl, explicitCid) {
@@ -691,21 +746,42 @@
       toggleInFlight = false;
       modelInFlight = false;
       state.conversationId = nextCid;
-      state.opencodeRunning = false;
-      state.stateStatus = '';
-      state.task = '';
-      state.model = '';
-      state.branch = '';
-      state.startedAt = null;
-      state.lastError = '';
+      var cached = nextCid ? convCache.get(nextCid) : null;
+      if (cached) {
+        state.enabled = cached.enabled;
+        state.modelId = cached.modelId;
+        state.effort = cached.effort;
+        state.opencodeRunning = cached.opencodeRunning;
+        state.stateStatus = cached.stateStatus;
+        state.task = cached.task;
+        state.model = cached.model;
+        state.branch = cached.branch;
+        state.startedAt = cached.startedAt;
+        state.lastError = cached.lastError;
+        state.tasks = cached.tasks || {
+          active: [],
+          queued: [],
+          recent: [],
+          todayTokens: (state.tasks && state.tasks.todayTokens) || 0,
+          updatedAt: 0,
+        };
+      } else {
+        state.opencodeRunning = false;
+        state.stateStatus = '';
+        state.task = '';
+        state.model = '';
+        state.branch = '';
+        state.startedAt = null;
+        state.lastError = '';
+        state.tasks = {
+          active: [],
+          queued: [],
+          recent: [],
+          todayTokens: (state.tasks && state.tasks.todayTokens) || 0,
+          updatedAt: 0,
+        };
+      }
       state.expandedTaskId = '';
-      state.tasks = {
-        active: [],
-        queued: [],
-        recent: [],
-        todayTokens: (state.tasks && state.tasks.todayTokens) || 0,
-        updatedAt: 0,
-      };
       fallbackStartedAt = 0;
       lastLiveFeedSig = '';
       lastTasksPaneSig = '';
@@ -713,18 +789,19 @@
       return true;
     }
 
-    function isElVisible(el) {
-      if (!el || !el.isConnected) return false;
+    function getVisibleRect(el) {
+      if (!el || !el.isConnected) return null;
       try {
+        var rect = el.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) return null;
         var cs = win.getComputedStyle ? win.getComputedStyle(el) : null;
         if (cs) {
-          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-          if (parseFloat(cs.opacity || '1') <= 0.05) return false;
+          if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+          if (parseFloat(cs.opacity || '1') <= 0.05) return null;
         }
-        var rect = el.getBoundingClientRect();
-        return rect && rect.width > 0 && rect.height > 0;
+        return rect;
       } catch {
-        return false;
+        return null;
       }
     }
 
@@ -736,8 +813,8 @@
       for (var i = 0; i < list.length; i++) {
         var el = list[i];
         if (!el || (rootEl && rootEl.contains(el))) continue;
-        if (!isElVisible(el)) continue;
-        var rect = el.getBoundingClientRect();
+        var rect = getVisibleRect(el);
+        if (!rect) continue;
         if (rect.width > 180 && rect.height > 30) {
           var area = rect.width * rect.height;
           if (area > bestArea) {
@@ -759,8 +836,9 @@
         var cards = doc.querySelectorAll(TOP_CARDS_SEL);
         for (var i = 0; i < cards.length; i++) {
           var card = cards[i];
-          if (!card || (rootEl && rootEl.contains(card)) || !isElVisible(card)) continue;
-          var r = card.getBoundingClientRect();
+          if (!card || (rootEl && rootEl.contains(card))) continue;
+          var r = getVisibleRect(card);
+          if (!r) continue;
           if (r.right > cRect.left + 8 && r.left < cRect.right - 8 && r.bottom <= cRect.top + 14 && (cRect.top - r.bottom) < 220) {
             if (r.top < top) top = r.top;
           }
@@ -777,7 +855,16 @@
       if (rootLeft + popLeft + 340 > vw) {
         popLeft = Math.max(0, vw - rootLeft - 340);
       }
-      els.popover.style.left = Math.round(popLeft) + 'px';
+      setStyle(els.popover, 'left', Math.round(popLeft) + 'px');
+    }
+
+    function hideRoot() {
+      var wasVis = lastPos.vis || state.visible;
+      lastCompRect = null;
+      lastPos.vis = false;
+      setDisp(rootEl, 'none');
+      state.visible = false;
+      if (wasVis || lastReportedGeom !== '0') scheduleTerrainNotify(false);
     }
 
     function measureAndPosition() {
@@ -785,40 +872,54 @@
       var comp = findActiveComposer();
       activeCompEl = comp ? comp.el : null;
       if (!comp) {
-        rootEl.style.display = 'none';
-        state.visible = false;
-        notifyPetTerrain(false);
+        hideRoot();
         return;
       }
       var cRect = comp.rect;
       var vh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || 0;
       if (!(cRect.bottom > 0 && cRect.top < vh) || cRect.width < 280) {
-        rootEl.style.display = 'none';
-        state.visible = false;
-        notifyPetTerrain(false);
+        hideRoot();
         return;
       }
       var anchorTop = resolveAnchorTop(cRect);
       if (anchorTop < 76) {
-        rootEl.style.display = 'none';
-        state.visible = false;
-        notifyPetTerrain(false);
+        hideRoot();
         return;
       }
       var robotW = Math.round(Math.min(216, Math.max(148, cRect.width * 0.30)));
       lastRobotW = robotW;
       lastStripMaxW = Math.floor(cRect.width - robotW - 210);
-      if (els.robotWrap) els.robotWrap.style.width = robotW + 'px';
+      var prevCompRect = lastCompRect;
+      lastCompRect = { left: cRect.left, width: cRect.width, top: cRect.top, bottom: cRect.bottom };
 
       var left = Math.max(8, Math.round(cRect.left + 8));
       var bottom = Math.max(10, Math.round(vh - anchorTop - 3));
-      rootEl.style.left = left + 'px';
-      rootEl.style.bottom = bottom + 'px';
-      rootEl.style.display = 'block';
+      var posChanged = !lastPos.vis || lastPos.left !== left || lastPos.bottom !== bottom || lastPos.robotW !== robotW;
+      var compWChanged = !prevCompRect || Math.abs(prevCompRect.width - cRect.width) >= 2;
+
+      if (lastPos.robotW !== robotW) {
+        if (els.robotWrap) setStyle(els.robotWrap, 'width', robotW + 'px');
+        lastPos.robotW = robotW;
+      }
+      if (lastPos.left !== left) {
+        setStyle(rootEl, 'left', left + 'px');
+        lastPos.left = left;
+      }
+      if (lastPos.bottom !== bottom) {
+        setStyle(rootEl, 'bottom', bottom + 'px');
+        lastPos.bottom = bottom;
+      }
+      if (!lastPos.vis) {
+        setDisp(rootEl, 'block');
+        lastPos.vis = true;
+      }
       state.visible = true;
-      positionPopover();
+      if (state.popoverOpen) positionPopover();
+      var prevFeedSig = lastLiveFeedSig;
       renderLiveFeed();
-      notifyPetTerrain(false);
+      if (posChanged || compWChanged || prevFeedSig !== lastLiveFeedSig) {
+        scheduleTerrainNotify(false);
+      }
     }
 
     function scheduleMeasure() {
@@ -862,45 +963,45 @@
     }
 
     function setOpenCodeRobot(robotState, receivingSignal) {
-      els.ocFaceCode.style.display = robotState === 'coding' ? '' : 'none';
-      els.ocFaceStandby.style.display = robotState === 'standby' ? '' : 'none';
-      els.ocFaceSleep.style.display = robotState === 'sleep' ? '' : 'none';
-      els.ocSparks.style.display = robotState === 'coding' ? '' : 'none';
-      els.ocSleepFx.style.display = robotState === 'sleep' ? '' : 'none';
-      els.ocSig1.style.display = receivingSignal ? '' : 'none';
-      els.ocSig2.style.display = receivingSignal ? '' : 'none';
-      els.ocConsole.style.opacity = robotState === 'coding' ? '1' : (robotState === 'standby' ? '0.45' : '0.12');
+      setDisp(els.ocFaceCode, robotState === 'coding' ? '' : 'none');
+      setDisp(els.ocFaceStandby, robotState === 'standby' ? '' : 'none');
+      setDisp(els.ocFaceSleep, robotState === 'sleep' ? '' : 'none');
+      setDisp(els.ocSparks, robotState === 'coding' ? '' : 'none');
+      setDisp(els.ocSleepFx, robotState === 'sleep' ? '' : 'none');
+      setDisp(els.ocSig1, receivingSignal ? '' : 'none');
+      setDisp(els.ocSig2, receivingSignal ? '' : 'none');
+      setStyle(els.ocConsole, 'opacity', robotState === 'coding' ? '1' : (robotState === 'standby' ? '0.45' : '0.12'));
 
       if (robotState === 'coding') {
-        els.botOc.style.opacity = '1';
-        els.ocBody.setAttribute('class', 'oc-body-breath');
-        els.ocHead.setAttribute('class', 'oc-head-focus');
-        els.ocArmL.setAttribute('class', 'oc-arm-l-type');
-        els.ocArmR.setAttribute('class', 'oc-arm-r-type');
-        els.ocAntLed.setAttribute('fill', '#fbbf24');
-        els.ocAntLed.setAttribute('class', 'beacon-pulse');
-        els.ocBaseLed.setAttribute('opacity', '0.95');
-        els.ocChestBar.setAttribute('opacity', '0.95');
+        setStyle(els.botOc, 'opacity', '1');
+        setAttr(els.ocBody, 'class', 'oc-body-breath');
+        setAttr(els.ocHead, 'class', 'oc-head-focus');
+        setAttr(els.ocArmL, 'class', 'oc-arm-l-type');
+        setAttr(els.ocArmR, 'class', 'oc-arm-r-type');
+        setAttr(els.ocAntLed, 'fill', '#fbbf24');
+        setAttr(els.ocAntLed, 'class', 'beacon-pulse');
+        setAttr(els.ocBaseLed, 'opacity', '0.95');
+        setAttr(els.ocChestBar, 'opacity', '0.95');
       } else if (robotState === 'standby') {
-        els.botOc.style.opacity = '0.94';
-        els.ocBody.setAttribute('class', '');
-        els.ocHead.setAttribute('class', 'oc-head-watch');
-        els.ocArmL.setAttribute('class', '');
-        els.ocArmR.setAttribute('class', '');
-        els.ocAntLed.setAttribute('fill', '#22d3ee');
-        els.ocAntLed.setAttribute('class', '');
-        els.ocBaseLed.setAttribute('opacity', '0.5');
-        els.ocChestBar.setAttribute('opacity', '0.5');
+        setStyle(els.botOc, 'opacity', '0.94');
+        setAttr(els.ocBody, 'class', '');
+        setAttr(els.ocHead, 'class', 'oc-head-watch');
+        setAttr(els.ocArmL, 'class', '');
+        setAttr(els.ocArmR, 'class', '');
+        setAttr(els.ocAntLed, 'fill', '#22d3ee');
+        setAttr(els.ocAntLed, 'class', '');
+        setAttr(els.ocBaseLed, 'opacity', '0.5');
+        setAttr(els.ocChestBar, 'opacity', '0.5');
       } else {
-        els.botOc.style.opacity = state.enabled ? '0.72' : '0.44';
-        els.ocBody.setAttribute('class', '');
-        els.ocHead.setAttribute('class', 'oc-head-rest');
-        els.ocArmL.setAttribute('class', '');
-        els.ocArmR.setAttribute('class', '');
-        els.ocAntLed.setAttribute('fill', '#475569');
-        els.ocAntLed.setAttribute('class', '');
-        els.ocBaseLed.setAttribute('opacity', '0.15');
-        els.ocChestBar.setAttribute('opacity', '0.18');
+        setStyle(els.botOc, 'opacity', state.enabled ? '0.72' : '0.44');
+        setAttr(els.ocBody, 'class', '');
+        setAttr(els.ocHead, 'class', 'oc-head-rest');
+        setAttr(els.ocArmL, 'class', '');
+        setAttr(els.ocArmR, 'class', '');
+        setAttr(els.ocAntLed, 'fill', '#475569');
+        setAttr(els.ocAntLed, 'class', '');
+        setAttr(els.ocBaseLed, 'opacity', '0.15');
+        setAttr(els.ocChestBar, 'opacity', '0.18');
       }
     }
 
@@ -916,16 +1017,19 @@
       var liveCount = t.active.length + t.queued.length;
       if (liveCount > 0) {
         var firstStart = (t.active[0] && t.active[0].startedAt) || state.startedAt || fallbackStartedAt;
-        els.pillTasksText.textContent = firstStart
-          ? ('任务 ' + liveCount + ' · ' + formatDuration((Date.now() - firstStart) / 1000))
-          : ('任务 ' + liveCount);
-        els.pillTasksBtn.className = 'oc-pill-btn oc-pill-tasks is-live';
+        setText(
+          els.pillTasksText,
+          firstStart
+            ? ('任务 ' + liveCount + ' · ' + formatDuration((Date.now() - firstStart) / 1000))
+            : ('任务 ' + liveCount)
+        );
+        setCls(els.pillTasksBtn, 'oc-pill-btn oc-pill-tasks is-live');
       } else if (state.opencodeRunning) {
-        els.pillTasksText.textContent = '任务 · ' + computeElapsedLabel();
-        els.pillTasksBtn.className = 'oc-pill-btn oc-pill-tasks is-live';
+        setText(els.pillTasksText, '任务 · ' + computeElapsedLabel());
+        setCls(els.pillTasksBtn, 'oc-pill-btn oc-pill-tasks is-live');
       } else {
-        els.pillTasksText.textContent = '任务';
-        els.pillTasksBtn.className = 'oc-pill-btn oc-pill-tasks';
+        setText(els.pillTasksText, '任务');
+        setCls(els.pillTasksBtn, 'oc-pill-btn oc-pill-tasks');
       }
     }
 
@@ -934,7 +1038,7 @@
       var nowTs = Date.now();
       if (state.opencodeRunning && els.popBadge) {
         var prefix = state.mode === 'collab' ? '双机协同 · ' : '反重力 → OpenCode · ';
-        els.popBadge.textContent = prefix + computeElapsedLabel();
+        setText(els.popBadge, prefix + computeElapsedLabel());
       }
       updatePillTasksLabel();
       var timers = rootEl.querySelectorAll('[data-oc-started-at]');
@@ -942,7 +1046,7 @@
         var el = timers[i];
         var st = Number(el.getAttribute('data-oc-started-at'));
         if (Number.isFinite(st) && st > 0) {
-          el.textContent = formatDuration((nowTs - st) / 1000);
+          setText(el, formatDuration((nowTs - st) / 1000));
         }
       }
     }
@@ -1237,45 +1341,46 @@
       var hasEffort = state.modelId !== 'gemini-3.5-flash-lite';
       var shortName = MODEL_SHORT[state.modelId] || 'Neon';
       var effortTxt = EFFORT_CN[state.effort] || '极高';
-      els.pillModel.textContent = hasEffort ? (shortName + ' · ' + effortTxt) : shortName;
-      els.effortSec.style.display = hasEffort ? '' : 'none';
-      els.effortNote.textContent = EFFORT_NOTE[state.effort] || '满血深度思考';
+      setText(els.pillModel, hasEffort ? (shortName + ' · ' + effortTxt) : shortName);
+      setDisp(els.effortSec, hasEffort ? '' : 'none');
+      setText(els.effortNote, EFFORT_NOTE[state.effort] || '满血深度思考');
 
       for (var mi = 0; mi < els.modelBtns.length; mi++) {
         var mb = els.modelBtns[mi];
-        mb.className = mb.getAttribute('data-oc-model') === state.modelId ? 'oc-opt-btn is-model-on' : 'oc-opt-btn';
+        setCls(mb, mb.getAttribute('data-oc-model') === state.modelId ? 'oc-opt-btn is-model-on' : 'oc-opt-btn');
       }
       for (var ei = 0; ei < els.effortBtns.length; ei++) {
         var eb = els.effortBtns[ei];
-        eb.className = eb.getAttribute('data-oc-effort') === state.effort ? 'oc-opt-btn oc-opt-center is-effort-on' : 'oc-opt-btn oc-opt-center';
+        setCls(eb, eb.getAttribute('data-oc-effort') === state.effort ? 'oc-opt-btn oc-opt-center is-effort-on' : 'oc-opt-btn oc-opt-center');
       }
-      els.popover.className = state.popoverOpen ? 'oc-popover is-open' : 'oc-popover';
+      setCls(els.popover, state.popoverOpen ? 'oc-popover is-open' : 'oc-popover');
       if (state.popoverOpen) positionPopover();
 
       // Dual-tab bar & pane visibility
       var liveCount = state.tasks.active.length + state.tasks.queued.length;
       if (els.tabTasks) {
-        els.tabTasks.textContent = liveCount > 0 ? ('任务 · ' + liveCount) : '任务';
-        els.tabTasks.className = state.activeTab === 'tasks' ? 'oc-tab is-active' : 'oc-tab';
-        els.tabTasks.setAttribute('aria-selected', String(state.activeTab === 'tasks'));
+        setText(els.tabTasks, liveCount > 0 ? ('任务 · ' + liveCount) : '任务');
+        setCls(els.tabTasks, state.activeTab === 'tasks' ? 'oc-tab is-active' : 'oc-tab');
+        setAttr(els.tabTasks, 'aria-selected', String(state.activeTab === 'tasks'));
       }
       if (els.tabConfig) {
-        els.tabConfig.className = state.activeTab === 'config' ? 'oc-tab is-active' : 'oc-tab';
-        els.tabConfig.setAttribute('aria-selected', String(state.activeTab === 'config'));
+        setCls(els.tabConfig, state.activeTab === 'config' ? 'oc-tab is-active' : 'oc-tab');
+        setAttr(els.tabConfig, 'aria-selected', String(state.activeTab === 'config'));
       }
-      if (els.paneTasks) els.paneTasks.style.display = state.activeTab === 'tasks' ? 'flex' : 'none';
-      if (els.paneConfig) els.paneConfig.style.display = state.activeTab === 'config' ? 'flex' : 'none';
+      setDisp(els.paneTasks, state.activeTab === 'tasks' ? 'flex' : 'none');
+      setDisp(els.paneConfig, state.activeTab === 'config' ? 'flex' : 'none');
 
       // Pill task indicator, live feed strips, and tasks pane
       updatePillTasksLabel();
+      var prevFeedSig = lastLiveFeedSig;
       renderLiveFeed();
       renderTasksPane();
 
       // Switch state
-      els.switchBtn.setAttribute('aria-checked', String(state.enabled));
-      els.switchText.textContent = state.enabled ? 'ON' : 'OFF';
-      els.switchText.style.color = state.enabled ? '#22d3ee' : '';
-      els.switchTrack.className = state.enabled ? 'oc-switch-track is-on' : 'oc-switch-track';
+      setAttr(els.switchBtn, 'aria-checked', String(state.enabled));
+      setText(els.switchText, state.enabled ? 'ON' : 'OFF');
+      setStyle(els.switchText, 'color', state.enabled ? '#22d3ee' : '');
+      setCls(els.switchTrack, state.enabled ? 'oc-switch-track is-on' : 'oc-switch-track');
 
       // Quota UI (clear 30-day breakdown)
       var q = state.quota;
@@ -1286,113 +1391,134 @@
       var cachePct = q && Number.isFinite(Number(q.cacheHitPct)) ? Number(q.cacheHitPct) : 0;
 
       if (limited) {
-        els.pillQuota.textContent = '429';
-        els.pillQuota.style.color = '#fbbf24';
-        els.popHealth.textContent = '额度受限 (429)';
-        els.popHealth.style.color = '#fbbf24';
+        setText(els.pillQuota, '429');
+        setStyle(els.pillQuota, 'color', '#fbbf24');
+        setText(els.popHealth, '额度受限 (429)');
+        setStyle(els.popHealth, 'color', '#fbbf24');
       } else if (state.opencodeRunning) {
-        els.pillQuota.textContent = q && (q.ok || totalTokens > 0) ? formatTokensShort(totalTokens) : '运行中';
-        els.pillQuota.style.color = '#22d3ee';
-        els.popHealth.textContent = '消耗中 · 正常';
-        els.popHealth.style.color = '#22d3ee';
+        setText(els.pillQuota, q && (q.ok || totalTokens > 0) ? formatTokensShort(totalTokens) : '运行中');
+        setStyle(els.pillQuota, 'color', '#22d3ee');
+        setText(els.popHealth, '消耗中 · 正常');
+        setStyle(els.popHealth, 'color', '#22d3ee');
       } else if (!state.enabled) {
-        els.pillQuota.textContent = q && (q.ok || totalTokens > 0) ? formatTokensShort(totalTokens) : '已关';
-        els.pillQuota.style.color = '';
-        els.popHealth.textContent = '自动派发已关闭';
-        els.popHealth.style.color = '#94a3b8';
+        setText(els.pillQuota, q && (q.ok || totalTokens > 0) ? formatTokensShort(totalTokens) : '已关');
+        setStyle(els.pillQuota, 'color', '');
+        setText(els.popHealth, '自动派发已关闭');
+        setStyle(els.popHealth, 'color', '#94a3b8');
       } else if (q && q.ok) {
-        els.pillQuota.textContent = formatTokensShort(totalTokens);
-        els.pillQuota.style.color = '';
-        els.popHealth.textContent = '状态正常';
-        els.popHealth.style.color = '#34d399';
+        setText(els.pillQuota, formatTokensShort(totalTokens));
+        setStyle(els.pillQuota, 'color', '');
+        setText(els.popHealth, '状态正常');
+        setStyle(els.popHealth, 'color', '#34d399');
       } else {
-        els.pillQuota.textContent = '--';
-        els.pillQuota.style.color = '';
-        els.popHealth.textContent = '待同步';
-        els.popHealth.style.color = '#94a3b8';
+        setText(els.pillQuota, '--');
+        setStyle(els.pillQuota, 'color', '');
+        setText(els.popHealth, '待同步');
+        setStyle(els.popHealth, 'color', '#94a3b8');
       }
       if (els.popToday) {
         var todayTok = Number(state.tasks && state.tasks.todayTokens);
-        els.popToday.textContent = Number.isFinite(todayTok) && todayTok > 0
-          ? formatTokens(todayTok)
-          : (state.tasks && state.tasks.updatedAt > 0 ? '0' : '--');
+        setText(
+          els.popToday,
+          Number.isFinite(todayTok) && todayTok > 0
+            ? formatTokens(todayTok)
+            : (state.tasks && state.tasks.updatedAt > 0 ? '0' : '--')
+        );
       }
-      els.popTotal.textContent = q && (q.ok || totalTokens > 0) ? formatTokens(totalTokens) : '--';
-      els.popBreakdown.textContent = q && (q.ok || totalTokens > 0)
-        ? ('缓存命中 ' + formatTokens(cacheRead) + ' (' + cachePct + '%) · 净新增 ' + formatTokens(netTokens))
-        : '缓存命中 -- · 净新增 --';
+      setText(els.popTotal, q && (q.ok || totalTokens > 0) ? formatTokens(totalTokens) : '--');
+      setText(
+        els.popBreakdown,
+        q && (q.ok || totalTokens > 0)
+          ? ('缓存命中 ' + formatTokens(cacheRead) + ' (' + cachePct + '%) · 净新增 ' + formatTokens(netTokens))
+          : '缓存命中 -- · 净新增 --'
+      );
 
-      // 4-state robot choreography
-      els.fxHandoff.style.display = 'none';
-      els.fxCollab.style.display = 'none';
-      els.agyHolo.style.display = 'none';
-      els.agyFinR.setAttribute('class', 'agy-fin-r');
-      els.agyEyeTrack.setAttribute('class', '');
+      // 4-state robot choreography (memoized by robotSig to avoid restarting SVG animations)
+      var robotSig = mode + '|' + (state.enabled ? 1 : 0) + '|' + (limited ? 1 : 0);
+      if (robotSig !== lastRobotSig) {
+        lastRobotSig = robotSig;
+        if (mode === 'idle') {
+          setStyle(els.pill, 'borderColor', '');
+          setStyle(els.led, 'background', limited ? '#f59e0b' : (state.enabled ? '#34d399' : '#71717a'));
+          setCls(els.led, limited ? 'oc-led oc-led-pulse' : 'oc-led');
+          setText(els.popBadge, state.enabled ? '双机休眠待命' : '反重力待命');
+          setStyle(els.popBadge, 'color', '');
 
-      if (mode === 'idle') {
-        els.pill.style.borderColor = '';
-        els.led.style.background = limited ? '#f59e0b' : (state.enabled ? '#34d399' : '#71717a');
-        els.led.className = limited ? 'oc-led oc-led-pulse' : 'oc-led';
-        els.popBadge.textContent = state.enabled ? '双机休眠待命' : '反重力待命';
-        els.popBadge.style.color = '';
+          setDisp(els.fxHandoff, 'none');
+          setDisp(els.fxCollab, 'none');
+          setDisp(els.agyHolo, 'none');
+          setAttr(els.agyFinR, 'class', 'agy-fin-r');
+          setAttr(els.agyEyeTrack, 'class', '');
+          setAttr(els.botAgy, 'class', 'agy-rest');
+          setDisp(els.agyEyesActive, 'none');
+          setDisp(els.agyEyesRest, '');
+          setAttr(els.agyCoreGem, 'opacity', '0.4');
+          setAttr(els.agyHalo, 'opacity', '0.24');
+          setOpenCodeRobot('sleep', false);
+        } else if (mode === 'agy') {
+          setStyle(els.pill, 'borderColor', 'rgba(139,92,246,0.5)');
+          setStyle(els.led, 'background', '#a78bfa');
+          setCls(els.led, 'oc-led oc-led-pulse');
+          setText(els.popBadge, state.enabled ? '反重力规划审查中' : '反重力直接执行中');
+          setStyle(els.popBadge, 'color', '#a78bfa');
 
-        els.botAgy.setAttribute('class', 'agy-rest');
-        els.agyEyesActive.style.display = 'none';
-        els.agyEyesRest.style.display = '';
-        els.agyCoreGem.setAttribute('opacity', '0.4');
-        els.agyHalo.setAttribute('opacity', '0.24');
-        setOpenCodeRobot('sleep', false);
-      } else if (mode === 'agy') {
-        els.pill.style.borderColor = 'rgba(139,92,246,0.5)';
-        els.led.style.background = '#a78bfa';
-        els.led.className = 'oc-led oc-led-pulse';
-        els.popBadge.textContent = state.enabled ? '反重力规划审查中' : '反重力直接执行中';
-        els.popBadge.style.color = '#a78bfa';
+          setDisp(els.fxHandoff, 'none');
+          setDisp(els.fxCollab, 'none');
+          setDisp(els.agyHolo, '');
+          setAttr(els.agyFinR, 'class', 'agy-fin-r');
+          setAttr(els.agyEyeTrack, 'class', 'agy-look-scan');
+          setAttr(els.botAgy, 'class', 'agy-work');
+          setDisp(els.agyEyesActive, '');
+          setDisp(els.agyEyesRest, 'none');
+          setAttr(els.agyCoreGem, 'opacity', '1');
+          setAttr(els.agyHalo, 'opacity', '0.85');
+          setOpenCodeRobot(state.enabled ? 'standby' : 'sleep', false);
+        } else if (mode === 'handoff') {
+          setStyle(els.pill, 'borderColor', 'rgba(34,211,238,0.55)');
+          setStyle(els.led, 'background', '#22d3ee');
+          setCls(els.led, 'oc-led oc-led-pulse');
+          setStyle(els.popBadge, 'color', '#22d3ee');
 
-        els.botAgy.setAttribute('class', 'agy-work');
-        els.agyEyesActive.style.display = '';
-        els.agyEyesRest.style.display = 'none';
-        els.agyEyeTrack.setAttribute('class', 'agy-look-scan');
-        els.agyHolo.style.display = '';
-        els.agyCoreGem.setAttribute('opacity', '1');
-        els.agyHalo.setAttribute('opacity', '0.85');
-        setOpenCodeRobot(state.enabled ? 'standby' : 'sleep', false);
-      } else if (mode === 'handoff') {
-        els.pill.style.borderColor = 'rgba(34,211,238,0.55)';
-        els.led.style.background = '#22d3ee';
-        els.led.className = 'oc-led oc-led-pulse';
-        els.popBadge.textContent = '反重力 → OpenCode · ' + computeElapsedLabel();
-        els.popBadge.style.color = '#22d3ee';
+          setDisp(els.fxHandoff, '');
+          setDisp(els.fxCollab, 'none');
+          setDisp(els.agyHolo, 'none');
+          setAttr(els.agyFinR, 'class', 'agy-fin-emit');
+          setAttr(els.agyEyeTrack, 'class', 'agy-look-right');
+          setAttr(els.botAgy, 'class', 'agy-dispatch');
+          setDisp(els.agyEyesActive, '');
+          setDisp(els.agyEyesRest, 'none');
+          setAttr(els.agyCoreGem, 'opacity', '0.9');
+          setAttr(els.agyHalo, 'opacity', '0.7');
+          setOpenCodeRobot('coding', true);
+        } else {
+          setStyle(els.pill, 'borderColor', 'rgba(192,132,252,0.6)');
+          setStyle(els.led, 'background', '#c084fc');
+          setCls(els.led, 'oc-led oc-led-pulse');
+          setStyle(els.popBadge, 'color', '#c084fc');
 
-        els.botAgy.setAttribute('class', 'agy-dispatch');
-        els.agyFinR.setAttribute('class', 'agy-fin-emit');
-        els.agyEyesActive.style.display = '';
-        els.agyEyesRest.style.display = 'none';
-        els.agyEyeTrack.setAttribute('class', 'agy-look-right');
-        els.agyCoreGem.setAttribute('opacity', '0.9');
-        els.agyHalo.setAttribute('opacity', '0.7');
-        els.fxHandoff.style.display = '';
-        setOpenCodeRobot('coding', true);
-      } else {
-        els.pill.style.borderColor = 'rgba(192,132,252,0.6)';
-        els.led.style.background = '#c084fc';
-        els.led.className = 'oc-led oc-led-pulse';
-        els.popBadge.textContent = '双机协同 · ' + computeElapsedLabel();
-        els.popBadge.style.color = '#c084fc';
-
-        els.botAgy.setAttribute('class', 'agy-work');
-        els.agyEyesActive.style.display = '';
-        els.agyEyesRest.style.display = 'none';
-        els.agyEyeTrack.setAttribute('class', 'agy-look-scan');
-        els.agyHolo.style.display = '';
-        els.agyCoreGem.setAttribute('opacity', '1');
-        els.agyHalo.setAttribute('opacity', '0.95');
-        els.fxCollab.style.display = '';
-        setOpenCodeRobot('coding', true);
+          setDisp(els.fxHandoff, 'none');
+          setDisp(els.fxCollab, '');
+          setDisp(els.agyHolo, '');
+          setAttr(els.agyFinR, 'class', 'agy-fin-r');
+          setAttr(els.agyEyeTrack, 'class', 'agy-look-scan');
+          setAttr(els.botAgy, 'class', 'agy-work');
+          setDisp(els.agyEyesActive, '');
+          setDisp(els.agyEyesRest, 'none');
+          setAttr(els.agyCoreGem, 'opacity', '1');
+          setAttr(els.agyHalo, 'opacity', '0.95');
+          setOpenCodeRobot('coding', true);
+        }
+      }
+      if (mode === 'handoff') {
+        setText(els.popBadge, '反重力 → OpenCode · ' + computeElapsedLabel());
+      } else if (mode === 'collab') {
+        setText(els.popBadge, '双机协同 · ' + computeElapsedLabel());
       }
 
       syncElapsedTimer();
-      notifyPetTerrain(false);
+      if (prevFeedSig !== lastLiveFeedSig) {
+        scheduleTerrainNotify(false);
+      }
     }
 
     function applySelectedModel(sel) {
@@ -1423,13 +1549,37 @@
           updatedAt: Number.isFinite(Number(res.tasks.updatedAt)) ? Number(res.tasks.updatedAt) : 0,
         };
       }
+      if (state.conversationId) {
+        if (convCache.has(state.conversationId)) {
+          convCache.delete(state.conversationId);
+        } else if (convCache.size >= 32) {
+          var oldestKey = convCache.keys().next().value;
+          if (oldestKey !== undefined) convCache.delete(oldestKey);
+        }
+        convCache.set(state.conversationId, {
+          enabled: state.enabled,
+          modelId: state.modelId,
+          effort: state.effort,
+          opencodeRunning: state.opencodeRunning,
+          stateStatus: state.stateStatus,
+          task: state.task,
+          model: state.model,
+          branch: state.branch,
+          startedAt: state.startedAt,
+          lastError: state.lastError,
+          tasks: state.tasks,
+        });
+      }
       render();
     }
 
-    function pollStatus() {
+    function pollStatus(pollOpts) {
       if (destroyed || !active || doc.hidden) return;
-      measureAndPosition();
-      syncConversationScope(activeCompEl);
+      var fast = Boolean(pollOpts && typeof pollOpts === 'object' && pollOpts.fast);
+      if (!state.visible || !activeCompEl || !activeCompEl.isConnected) {
+        scheduleMeasure();
+      }
+      if (!fast) syncConversationScope(activeCompEl);
       if (pollInFlight) {
         render();
         return;
@@ -1437,7 +1587,7 @@
       pollInFlight = true;
       var myEpoch = reqEpoch;
       var cid = state.conversationId;
-      callBridge('get-status', { conversationId: cid }).then(function (res) {
+      callBridge('get-status', { conversationId: cid, fast: fast }).then(function (res) {
         if (myEpoch !== reqEpoch) return;
         pollInFlight = false;
         if (destroyed || !active) return;
@@ -1696,9 +1846,17 @@
       while (cleanups.length) {
         try { cleanups.pop()(); } catch {}
       }
-      if (measureRaf && isFn(win.cancelAnimationFrame)) {
-        try { win.cancelAnimationFrame(measureRaf); } catch {}
+      if (measureRaf) {
+        if (isFn(win.cancelAnimationFrame)) {
+          try { win.cancelAnimationFrame(measureRaf); } catch {}
+        }
         measureRaf = 0;
+      }
+      if (terrainRaf) {
+        if (isFn(win.cancelAnimationFrame)) {
+          try { win.cancelAnimationFrame(terrainRaf); } catch {}
+        }
+        terrainRaf = 0;
       }
       if (resizeObs) {
         try { resizeObs.disconnect(); } catch {}
@@ -1710,9 +1868,12 @@
       lastLiveFeedSig = '';
       lastTasksPaneSig = '';
       lastStripMaxW = 0;
+      lastCompRect = null;
+      lastPos = { vis: false, left: -1, bottom: -1, robotW: -1 };
+      lastRobotSig = '';
       state.visible = false;
       state.popoverOpen = false;
-      notifyPetTerrain(true);
+      scheduleTerrainNotify(true);
     }
 
     function start() {
@@ -1724,8 +1885,9 @@
       var onActiveConv = function (ev) {
         if (destroyed || !active) return;
         var nextCid = ev && ev.detail && typeof ev.detail.cascadeId === 'string' ? ev.detail.cascadeId : undefined;
-        measureAndPosition();
-        if (syncConversationScope(activeCompEl, nextCid)) pollStatus();
+        var changed = syncConversationScope(activeCompEl, nextCid);
+        scheduleMeasure();
+        if (changed) pollStatus({ fast: true });
       };
       if (isFn(win.addEventListener)) {
         win.addEventListener('resize', onResize, { passive: true });

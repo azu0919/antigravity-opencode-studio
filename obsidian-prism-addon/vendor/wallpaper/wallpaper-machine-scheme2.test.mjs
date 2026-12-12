@@ -268,6 +268,10 @@ test('2. detectSteamLibraries + scanSteamWorkshopDir detect WallpaperMachine and
   assert.ok(shimmed.includes('applyUserProperties'));
   assert.ok(shimmed.includes('\\u003c/script'));
   assert.ok(!shimmed.includes('dark</script>'));
+  assert.ok(shimmed.includes('ag-wp-vis'));
+  assert.ok(shimmed.includes('requestAnimationFrame'));
+  assert.ok(shimmed.includes('cancelAnimationFrame'));
+  assert.ok(shimmed.includes('setPaused'));
 });
 
 test('3. select-steam on web wallpaper serves sandboxed loopback HTML/assets/preview and rejects attacks', async (t) => {
@@ -319,6 +323,7 @@ test('3. select-steam on web wallpaper serves sandboxed loopback HTML/assets/pre
   assert.equal(htmlRes.headers['cross-origin-resource-policy'], 'cross-origin');
   assert.ok(htmlRes.text.includes('applyUserProperties'));
   assert.ok(htmlRes.text.includes('wallpaperRegisterAudioListener'));
+  assert.ok(htmlRes.text.includes('ag-wp-vis'));
   assert.ok(htmlRes.text.includes('\\u003c/script'));
 
   // 2) Subresources with opaque sandboxed iframe Origin: null & Sec-Fetch-Site: cross-site

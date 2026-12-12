@@ -1,5 +1,7 @@
 # AI Auto-Install Playbook (`AI_INSTALL.md`)
 
+**English** · [简体中文](./AI_INSTALL.zh-CN.md)
+
 > **Audience**: AI coding agents (Google Antigravity, OpenCode, Claude Code, etc.) asked by a user to install and configure `antigravity-opencode-studio` on their local machine.
 
 Follow these steps strictly in order. Stop and ask the human user **only** when an interactive step is required (such as `opencode auth login`, missing Marketplace plugins, or sudo/package-manager approval).

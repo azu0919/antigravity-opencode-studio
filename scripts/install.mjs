@@ -134,7 +134,7 @@ function reloadPrismDaemon(prismDir, dryRun) {
       const procCwd = cwdLine ? cwdLine.slice(1).trim() : '';
       if (procCwd !== absPrism && procCwd !== expectedCwd) continue;
       const cmdLine = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      if (!cmdLine.includes('obsidian-prism')) continue;
+      if (!/\bmain\.mjs\b/.test(cmdLine) && !cmdLine.includes('obsidian-prism')) continue;
       matched.push(pid);
       if (!dryRun) process.kill(pid, 'SIGTERM');
     } catch {}

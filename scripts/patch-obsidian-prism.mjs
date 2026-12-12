@@ -194,8 +194,33 @@ const HOOK_SPECS = [
       },
       {
         name: 'ui-pet-terrain-reserve',
-        check: 'ag-prism-oc-studio',
-        replaceTarget: "const activeInfoForCrab = getLightweightActiveInfo(primaryCard);\nqueuedCrabAnchor = pPl?.qa || null;\nsyncCrab(primaryCard, activeInfoForCrab, primaryModelInfo, mascotShouldPeek ? 'peek' : 'none', pPl?.qh || 0, ttZ[0], ttZ[1], cp?.wv);",
+        check: 'W.__agPrismOcStudioGeom',
+        replaceTargets: [
+          [
+            'const activeInfoForCrab = getLightweightActiveInfo(primaryCard);',
+            'if (primaryCard) {',
+            "  setAttrIfChanged(primaryCard, 'data-ag-prism-card-busy', activeInfoForCrab?.r ? '1' : '0');",
+            "  const pCardCid = resolveCascadeId(cl(primaryCard, S_IB)) || lastNotifiedCid || '';",
+            "  setAttrIfChanged(primaryCard, 'data-ag-prism-card-cid', pCardCid);",
+            '}',
+            'queuedCrabAnchor = pPl?.qa || null;',
+            'let ocLeftRes = 0, ocTooNarrow = false;',
+            "const ocRoof = queuedCrabAnchor || primaryCard, ocRoot = byId('ag-prism-oc-studio');",
+            'if (ocRoof && ocRoot && !isElHiddenByStyle(ocRoot)) {',
+            "  const rr = rc(ocRoof), ocRow = qs(ocRoot, '.oc-stage-row') || ocRoot, or = rc(ocRow);",
+            '  if (rr && or && or.width > 10 && or.right > rr.left && or.left < rr.right && or.bottom >= rr.top - 24 && or.top <= rr.top + 48) {',
+            '    const res = rd(or.right - rr.left + 14);',
+            '    if (res > 0 && res < rr.width) {',
+            '      ocLeftRes = res;',
+            '      if (rd(rr.width) - mx(ttZ[0], ocLeftRes) - ttZ[1] < 96) ocTooNarrow = true;',
+            '    }',
+            '  }',
+            '}',
+            'const effLeftRes = mx(ttZ[0], ocLeftRes);',
+            "syncCrab(primaryCard, activeInfoForCrab, primaryModelInfo, (mascotShouldPeek || ocTooNarrow) ? 'peek' : 'none', pPl?.qh || 0, effLeftRes, ttZ[1], cp?.wv);",
+          ].join('\n'),
+          "const activeInfoForCrab = getLightweightActiveInfo(primaryCard);\nqueuedCrabAnchor = pPl?.qa || null;\nsyncCrab(primaryCard, activeInfoForCrab, primaryModelInfo, mascotShouldPeek ? 'peek' : 'none', pPl?.qh || 0, ttZ[0], ttZ[1], cp?.wv);",
+        ],
         replacement: [
           'const activeInfoForCrab = getLightweightActiveInfo(primaryCard);',
           'if (primaryCard) {',
@@ -205,14 +230,22 @@ const HOOK_SPECS = [
           '}',
           'queuedCrabAnchor = pPl?.qa || null;',
           'let ocLeftRes = 0, ocTooNarrow = false;',
-          "const ocRoof = queuedCrabAnchor || primaryCard, ocRoot = byId('ag-prism-oc-studio');",
-          'if (ocRoof && ocRoot && !isElHiddenByStyle(ocRoot)) {',
-          "  const rr = rc(ocRoof), ocRow = qs(ocRoot, '.oc-stage-row') || ocRoot, or = rc(ocRow);",
-          '  if (rr && or && or.width > 10 && or.right > rr.left && or.left < rr.right && or.bottom >= rr.top - 24 && or.top <= rr.top + 48) {',
-          '    const res = rd(or.right - rr.left + 14);',
-          '    if (res > 0 && res < rr.width) {',
-          '      ocLeftRes = res;',
-          '      if (rd(rr.width) - mx(ttZ[0], ocLeftRes) - ttZ[1] < 96) ocTooNarrow = true;',
+          'const ocG = W.__agPrismOcStudioGeom;',
+          'if (ocG) {',
+          '  if (ocG.visible && ocG.reserve > 0 && ocG.anchorWidth > 0 && ocG.reserve < ocG.anchorWidth) {',
+          '    ocLeftRes = ocG.reserve;',
+          '    if (rd(ocG.anchorWidth) - mx(ttZ[0], ocLeftRes) - ttZ[1] < 96) ocTooNarrow = true;',
+          '  }',
+          '} else {',
+          "  const ocRoof = queuedCrabAnchor || primaryCard, ocRoot = byId('ag-prism-oc-studio');",
+          "  if (ocRoof && ocRoot && ocRoot.style.display !== 'none') {",
+          "    const rr = rc(ocRoof), ocRow = qs(ocRoot, '.oc-stage-row') || ocRoot, or = rc(ocRow);",
+          '    if (rr && or && or.width > 10 && or.right > rr.left && or.left < rr.right && or.bottom >= rr.top - 24 && or.top <= rr.top + 48) {',
+          '      const res = rd(or.right - rr.left + 14);',
+          '      if (res > 0 && res < rr.width) {',
+          '        ocLeftRes = res;',
+          '        if (rd(rr.width) - mx(ttZ[0], ocLeftRes) - ttZ[1] < 96) ocTooNarrow = true;',
+          '      }',
           '    }',
           '  }',
           '}',
@@ -251,17 +284,24 @@ function applyHunksToContent(relPath, original, hunks) {
       skipped.push(h.name);
       continue;
     }
-    if (h.replaceTarget) {
+    if (Array.isArray(h.replaceTargets)) {
+      const matched = h.replaceTargets.find((t) => typeof t === 'string' && t && content.includes(t));
+      if (!matched) {
+        throw new Error(`Patch anchor not found in ${relPath} for hunk "${h.name}". Upstream obsidian-prism version may differ.`);
+      }
+      content = content.replace(matched, () => h.replacement);
+      applied.push(h.name);
+    } else if (h.replaceTarget) {
       if (!content.includes(h.replaceTarget)) {
         throw new Error(`Patch anchor not found in ${relPath} for hunk "${h.name}". Upstream obsidian-prism version may differ.`);
       }
-      content = content.replace(h.replaceTarget, h.replacement);
+      content = content.replace(h.replaceTarget, () => h.replacement);
       applied.push(h.name);
     } else if (h.insertAfter) {
       if (!content.includes(h.insertAfter)) {
         throw new Error(`Patch anchor not found in ${relPath} for hunk "${h.name}". Upstream obsidian-prism version may differ.`);
       }
-      content = content.replace(h.insertAfter, h.insertAfter + h.addition);
+      content = content.replace(h.insertAfter, () => h.insertAfter + h.addition);
       applied.push(h.name);
     } else {
       throw new Error(`Invalid hunk spec for ${relPath}:${h.name}`);

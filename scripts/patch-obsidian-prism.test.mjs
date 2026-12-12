@@ -110,7 +110,10 @@ test('patchObsidianPrism patches cleanly, is idempotent on re-run, and unpatch r
     for (const rel of ADDON_FILES) {
       assert.equal(fs.existsSync(path.join(dir, rel)), true);
     }
-    assert.ok(fs.readFileSync(path.join(dir, 'ui-runtime.js'), 'utf8').includes('ag-prism-oc-studio-geom'));
+    const patchedUi = fs.readFileSync(path.join(dir, 'ui-runtime.js'), 'utf8');
+    assert.ok(patchedUi.includes('ag-prism-oc-studio-geom'));
+    assert.ok(patchedUi.includes('W.__agPrismOcStudioGeom'));
+    assert.ok(!patchedUi.includes('isElHiddenByStyle(ocRoot)'));
     assert.ok(fs.readFileSync(path.join(dir, 'src/daemon/rpc-dispatcher.mjs'), 'utf8').includes('handleOpenCodeStudioBinding'));
 
     // 3. Second real patch is 100% idempotent
@@ -131,6 +134,77 @@ test('patchObsidianPrism patches cleanly, is idempotent on re-run, and unpatch r
     for (const [rel, body] of Object.entries(originals)) {
       assert.equal(fs.readFileSync(path.join(dir, rel), 'utf8'), body, `Mismatch after uninstall: ${rel}`);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('patchObsidianPrism upgrades v1.1 patched ui-runtime.js in place without overwriting backup', () => {
+  const { dir, originals } = makeMockPrismDir();
+  try {
+    // Seed a v1.1 installation: first patch all files, then replace ui-runtime.js with the legacy v1.1 hunk
+    patchObsidianPrism({ prismDir: dir });
+    const uiPath = path.join(dir, 'ui-runtime.js');
+    const bakUiPath = path.join(dir, BACKUP_DIR_NAME, 'ui-runtime.js');
+    assert.equal(fs.readFileSync(bakUiPath, 'utf8'), originals['ui-runtime.js']);
+
+    const v1_1Ui = [
+      "lastNotifiedPaneCard = nc; lastNotifiedConvView = nv; lastNotifiedCid = nextCid;",
+      "W.__agPrismActiveCascadeId = nextCid || '';",
+      "de() && setAttrIfChanged(de(), 'data-ag-prism-active-cid', nextCid || '');",
+      "if (cidChanged && isFn(W?.dispatchEvent)) safe(() => W.dispatchEvent(typeof CustomEvent === 'function' ? new CustomEvent('ag-prism-active-conv', { detail: { cascadeId: nextCid || '' } }) : { type: 'ag-prism-active-conv', detail: { cascadeId: nextCid || '' } }));",
+      'const activeInfoForCrab = getLightweightActiveInfo(primaryCard);',
+      'if (primaryCard) {',
+      "  setAttrIfChanged(primaryCard, 'data-ag-prism-card-busy', activeInfoForCrab?.r ? '1' : '0');",
+      "  const pCardCid = resolveCascadeId(cl(primaryCard, S_IB)) || lastNotifiedCid || '';",
+      "  setAttrIfChanged(primaryCard, 'data-ag-prism-card-cid', pCardCid);",
+      '}',
+      'queuedCrabAnchor = pPl?.qa || null;',
+      'let ocLeftRes = 0, ocTooNarrow = false;',
+      "const ocRoof = queuedCrabAnchor || primaryCard, ocRoot = byId('ag-prism-oc-studio');",
+      'if (ocRoof && ocRoot && !isElHiddenByStyle(ocRoot)) {',
+      "  const rr = rc(ocRoof), ocRow = qs(ocRoot, '.oc-stage-row') || ocRoot, or = rc(ocRow);",
+      '  if (rr && or && or.width > 10 && or.right > rr.left && or.left < rr.right && or.bottom >= rr.top - 24 && or.top <= rr.top + 48) {',
+      '    const res = rd(or.right - rr.left + 14);',
+      '    if (res > 0 && res < rr.width) {',
+      '      ocLeftRes = res;',
+      '      if (rd(rr.width) - mx(ttZ[0], ocLeftRes) - ttZ[1] < 96) ocTooNarrow = true;',
+      '    }',
+      '  }',
+      '}',
+      'const effLeftRes = mx(ttZ[0], ocLeftRes);',
+      "syncCrab(primaryCard, activeInfoForCrab, primaryModelInfo, (mascotShouldPeek || ocTooNarrow) ? 'peek' : 'none', pPl?.qh || 0, effLeftRes, ttZ[1], cp?.wv);",
+      "  const onWinResize = () => safe(() => { if (!destroyed) { markRim(); smoothCaretCtl.bumpMetricsEpoch?.(); qCaret(false, false, true); if (hasTt || hasSnowOff || byId('ag-prism-oc-studio')) { dirtyFlags.c = true; scheduleSync(); } } });",
+      '  const onOcStudioGeom = () => safe(() => { if (!destroyed) { dirtyFlags.c = true; scheduleSync(); } });',
+      'const WIN_LISTENERS = [',
+      "['ag-prism-wp-vars-updated', onWpVars, false],",
+      "['ag-prism-oc-studio-geom', onOcStudioGeom, false],",
+      '];',
+      "for (const s of spB('|thought-view|omni|link-target|sidebar-studio|sidebar-host-sync|project-partitions|active-cid')) ra(html, 'data-ag-prism' + (s ? '-' + s : ''));",
+      "qaE(D, '[data-ag-prism-card-busy],[data-ag-prism-card-cid]', (e) => { ra(e, 'data-ag-prism-card-busy'); ra(e, 'data-ag-prism-card-cid'); });",
+    ].join('\n');
+    fs.writeFileSync(uiPath, v1_1Ui, 'utf8');
+
+    // Re-running patchObsidianPrism upgrades ui-runtime.js cleanly in place
+    const upgraded = patchObsidianPrism({ prismDir: dir });
+    assert.equal(upgraded.ok, true);
+    assert.deepEqual(upgraded.patchedFiles.map((p) => p.file), ['ui-runtime.js']);
+    assert.equal(upgraded.alreadyPatchedFiles.length, 9);
+
+    const upgradedUi = fs.readFileSync(uiPath, 'utf8');
+    assert.ok(upgradedUi.includes('W.__agPrismOcStudioGeom'));
+    assert.ok(!upgradedUi.includes('isElHiddenByStyle(ocRoot)'));
+    // Original upstream backup MUST remain untouched
+    assert.equal(fs.readFileSync(bakUiPath, 'utf8'), originals['ui-runtime.js']);
+
+    // Idempotent after upgrade
+    const idem = patchObsidianPrism({ prismDir: dir });
+    assert.equal(idem.patchedFiles.length, 0);
+    assert.equal(idem.alreadyPatchedFiles.length, 10);
+
+    // Uninstall still restores original upstream byte-for-byte
+    unpatchObsidianPrism({ prismDir: dir });
+    assert.equal(fs.readFileSync(uiPath, 'utf8'), originals['ui-runtime.js']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

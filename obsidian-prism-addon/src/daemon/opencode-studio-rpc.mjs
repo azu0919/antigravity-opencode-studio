@@ -975,6 +975,7 @@ export function createOpenCodeStudioService({
 
   async function getStatus(opts = {}) {
     const safeCid = sanitizeConversationId(typeof opts === 'string' ? opts : opts?.conversationId);
+    const fast = Boolean(isPlainObject(opts) && opts.fast);
     const scopeKey = safeCid || '__global__';
     const enabled = readOpenCodeEnabled(stateDir, safeCid);
     const state = readOpenCodeState(stateDir, safeCid);
@@ -1045,7 +1046,39 @@ export function createOpenCodeStudioService({
       now() - errTs <= QUOTA_429_WINDOW_MS
     );
 
-    const dbResult = await fetchDbTasks(opencodeRunning);
+    let dbResult;
+    let rawQuota;
+    if (fast) {
+      const anyDbPromoted = Array.from(dbPromotedByCid.values()).some(Boolean);
+      const tasksTtl = (opencodeRunning || anyDbPromoted) ? TASKS_RUNNING_TTL_MS : TASKS_IDLE_TTL_MS;
+      const hasCachedTasks = Boolean(tasksCache.value);
+      if (hasCachedTasks) {
+        dbResult = tasksCache.value;
+        if (now() - tasksCache.fetchedAt >= tasksTtl) {
+          void fetchDbTasks(opencodeRunning).catch(() => {});
+        }
+      }
+      const hasCachedQuota = Boolean(quotaCache.value);
+      if (hasCachedQuota) {
+        rawQuota = quotaCache.value;
+      }
+      if (!hasCachedTasks && !hasCachedQuota) {
+        [dbResult, rawQuota] = await Promise.all([
+          fetchDbTasks(opencodeRunning),
+          fetchQuota(opencodeRunning),
+        ]);
+      } else if (!hasCachedTasks) {
+        dbResult = await fetchDbTasks(opencodeRunning);
+      } else if (!hasCachedQuota) {
+        rawQuota = await fetchQuota(opencodeRunning);
+      }
+    } else {
+      [dbResult, rawQuota] = await Promise.all([
+        fetchDbTasks(opencodeRunning),
+        fetchQuota(opencodeRunning),
+      ]);
+    }
+
     const activeWindowMs = (stateValid || opencodeRunning) ? 12 * 60 * 1000 : 45 * 1000;
     const merged = mergeOpenCodeTasks({
       state,
@@ -1055,6 +1088,7 @@ export function createOpenCodeStudioService({
       activeWindowMs,
       conversationId: safeCid,
     });
+    const wasRunning = opencodeRunning;
     if (!opencodeRunning && merged.active.length > 0) {
       opencodeRunning = true;
       startedAt = merged.active[0].startedAt || now();
@@ -1063,7 +1097,16 @@ export function createOpenCodeStudioService({
       dbPromotedByCid.delete(scopeKey);
     }
 
-    const rawQuota = await fetchQuota(opencodeRunning);
+    if (fast) {
+      if (quotaCache.value) {
+        const quotaTtl = opencodeRunning ? QUOTA_RUNNING_TTL_MS : QUOTA_IDLE_TTL_MS;
+        if (now() - quotaCache.fetchedAt >= quotaTtl) {
+          void fetchQuota(opencodeRunning).catch(() => {});
+        }
+      }
+    } else if (!wasRunning && opencodeRunning) {
+      rawQuota = await fetchQuota(true);
+    }
     const quota = { ...rawQuota, quotaLimited };
     const selectedModel = readOpenCodeModel(stateDir, safeCid);
 
@@ -1206,7 +1249,7 @@ export async function handleOpenCodeStudioBinding(
   try {
     if (!checkCtx()) return;
     if (action === 'get-status') {
-      result = await svc.getStatus({ conversationId });
+      result = await svc.getStatus({ conversationId, fast: Boolean(actionPayload.fast) });
     } else if (action === 'set-enabled') {
       const rawEnabled = actionPayload.enabled;
       if (typeof rawEnabled !== 'boolean' && rawEnabled !== 'on' && rawEnabled !== 'off') {

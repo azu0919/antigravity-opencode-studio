@@ -872,3 +872,92 @@ test('per-conversation isolation keeps toggle, model, robot running state, and t
   }
 });
 
+test('getStatus({ fast: true }) returns cached quota and tasks immediately while refreshing expired caches in background', async () => {
+  const dir = makeTempDir();
+  try {
+    let clock = 1_770_000_300_000;
+    const fakeDb = path.join(dir, 'opencode.db');
+    fs.writeFileSync(fakeDb, 'db', 'utf8');
+
+    let statsCalls = 0;
+    let sqliteCalls = 0;
+    let releaseSlowStats = null;
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      execFile: async (bin) => {
+        if (bin === 'pgrep') throw new Error('no match');
+        statsCalls += 1;
+        if (statsCalls === 2) {
+          await new Promise((resolve) => { releaseSlowStats = resolve; });
+        }
+        return {
+          stdout: JSON.stringify({
+            models: [
+              {
+                model: { id: 'gemini-4-neon', providerID: 'google-ai-plan' },
+                tokens: { input: 1000 * statsCalls, output: 500, reasoning: 0, cache: { read: 2000, write: 0 } },
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      },
+      sqliteExecFile: async () => {
+        sqliteCalls += 1;
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'ses_fast_' + sqliteCalls,
+              title: 'Cached Task #' + sqliteCalls,
+              directory: '/tmp/fast-demo',
+              model: 'google-ai-plan/gemini-4-neon#xhigh',
+              tokens_input: 1000,
+              tokens_output: 200,
+              tokens_reasoning: 0,
+              tokens_cache_read: 500,
+              time_created: clock - 40_000,
+              time_updated: clock - 20_000,
+              time_busy: clock - 35_000,
+              time_idle: clock - 20_000,
+              idle_outcome: 'succeeded',
+              latest_part: 'text::' + JSON.stringify({ text: 'Done' }),
+              today_tokens: 1700 * sqliteCalls,
+            },
+          ]),
+          stderr: '',
+        };
+      },
+    });
+
+    // Warm caches via normal poll
+    const warm = await svc.getStatus({ conversationId: 'conv_fast_1' });
+    assert.equal(statsCalls, 1);
+    assert.equal(sqliteCalls, 1);
+    assert.equal(warm.quota.totalTokens, 3500);
+    assert.equal(warm.tasks.todayTokens, 1700);
+
+    // Advance clock past both tasks TTL (8s) and quota TTL (20s)
+    clock += 25_000;
+    const fastRes = await svc.getStatus({ conversationId: 'conv_fast_2', fast: true });
+    assert.equal(fastRes.ok, true);
+    assert.equal(fastRes.quota.totalTokens, 3500); // returned cached immediately before slow stats resolves
+    assert.equal(fastRes.tasks.todayTokens, 1700);
+    assert.equal(statsCalls, 2); // background refresh already kicked off
+    assert.equal(typeof releaseSlowStats, 'function');
+
+    // Finish background refresh and verify subsequent fast call sees fresh quota
+    releaseSlowStats();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const afterBg = await svc.getStatus({ conversationId: 'conv_fast_2', fast: true });
+    assert.equal(afterBg.quota.totalTokens, 4500);
+    assert.equal(sqliteCalls, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
