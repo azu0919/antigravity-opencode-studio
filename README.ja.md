@@ -4,6 +4,8 @@
 
 すぐに使えるローカル デュアルエージェント連携ツールチェーンです。**Google Antigravity** がローカルの司令塔（設計・調査・レビュー・テスト）を担い、中〜大規模な改修や複数リポジトリにまたがる実装タスクをローカルの **OpenCode（Google AI Ultra 独立月間プール）** へ自動で並列ディスパッチします。さらに、入力欄の左上に **フレームレス デュアルロボット アニメーション + リアルタイムタスク監視 + 会話ごとの独立トグル + デスクトップペット地形回避** を統合しています（Obsidian Prism Ch27 拡張）。
 
+![Antigravity OpenCode Studio フレームレス双機・リアルタイムタスクバー・ペット地形回避プレビュー](./docs/assets/hero-studio.png)
+
 ---
 
 ## 一番かんたんな導入方法：AI にそのまま送る
@@ -45,6 +47,18 @@ AI が [`AI_INSTALL.md`](./AI_INSTALL.md)（英語）または [`AI_INSTALL.zh-C
 
 ---
 
+## UI・アーキテクチャ プレビュー
+
+### 2 タブ コントロールセンター & 4 状態ロボット アニメーション
+
+![2 タブ すりガラス コントロールセンターと 4 状態デュアルロボット](./docs/assets/control-popover.png)
+
+### ローカル デュアルエージェント ルーティング & WallpaperMachine Scheme 2 サンドボックス
+
+![ローカル並列ルーティングと WallpaperMachine Scheme 2 サンドボックス構成](./docs/assets/architecture-wallpaper.png)
+
+---
+
 ## ディレクトリ構成
 
 ```text
@@ -54,6 +68,7 @@ AI が [`AI_INSTALL.md`](./AI_INSTALL.md)（英語）または [`AI_INSTALL.zh-C
 ├── README.ja.md                          # 日本語ドキュメント
 ├── AI_INSTALL.md                         # AI 向け決定論的インストール・検証手順書（English）
 ├── AI_INSTALL.zh-CN.md                   # AI 向け決定論的インストール・検証手順書（簡体字中国語）
+├── docs/assets/                          # README 用高解像度 UI・構成プレビュー画像
 ├── plugins/opencode-master/              # Antigravity マスタープラグイン（ルール、/delegate スキル、状態管理、並列スケジューラー）
 ├── opencode-config/AGENTS.md             # OpenCode グローバル高速化ルール（agy-fast 正確シグネチャ内包）
 ├── obsidian-prism-addon/                 # 独自 Obsidian Prism 拡張（Ch27 4 ファイル + WallpaperMachine Scheme 2 2 ファイル）

@@ -4,6 +4,8 @@
 
 一套开箱即用的本地双机协同工具链：让 **Google Antigravity** 担任本地总控（规划、探索、审查、测试），自动把中大型/多仓编码任务派发给本地 **OpenCode（Google AI Ultra 独立月度池）** 并行执行，并在输入框左上角提供 **无框双机器人动画 + 实时任务监控 + 会话级独立开关 + 桌宠地形避让**（基于 Obsidian Prism Ch27 扩展）。
 
+![Antigravity OpenCode Studio 无框双机、实时任务条与桌宠地形避让实景](./docs/assets/hero-studio.png)
+
 ---
 
 ## 最省事安装方式：直接发给你的 AI
@@ -45,6 +47,18 @@ AI 会自动读取 [`AI_INSTALL.zh-CN.md`](./AI_INSTALL.zh-CN.md)（中文）或
 
 ---
 
+## 界面与架构预览
+
+### 双页签控制台 & 双机四态动画
+
+![双页签磨砂控制台与双机四态动画](./docs/assets/control-popover.png)
+
+### 本地双机路由 & WallpaperMachine 方案 2 沙箱架构
+
+![本地双机并行路由与 WallpaperMachine 沙箱壁纸架构](./docs/assets/architecture-wallpaper.png)
+
+---
+
 ## 目录结构
 
 ```text
@@ -54,6 +68,7 @@ AI 会自动读取 [`AI_INSTALL.zh-CN.md`](./AI_INSTALL.zh-CN.md)（中文）或
 ├── README.ja.md                          # 日本語ドキュメント
 ├── AI_INSTALL.md                         # 专为 AI 编写的确定性安装与验收 SOP（English）
 ├── AI_INSTALL.zh-CN.md                   # 专为 AI 编写的确定性安装与验收 SOP（简体中文）
+├── docs/assets/                          # README 高分界面与架构展示图
 ├── plugins/opencode-master/              # Antigravity 总控插件（规则、/delegate 技能、会话态与并发调度器）
 ├── opencode-config/AGENTS.md             # OpenCode 全局提速规则（内联 agy-fast 精确签名）
 ├── obsidian-prism-addon/                 # 自研 Obsidian Prism 扩展（4 个 Ch27 文件 + 2 个 WallpaperMachine 方案 2 文件）

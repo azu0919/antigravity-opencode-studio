@@ -4,6 +4,8 @@
 
 An out-of-the-box local dual-agent toolchain: **Google Antigravity** acts as the local orchestrator (planning, exploration, review, and testing), automatically dispatching medium-to-large and multi-repo coding tasks in parallel to local **OpenCode (Google AI Ultra standalone monthly pool)**, paired with a **borderless dual-robot animation + live task monitor + per-conversation toggle + desktop pet terrain avoidance** anchored to the top-left of the input box (built as an Obsidian Prism Ch27 extension).
 
+![Antigravity OpenCode Studio borderless dual robots, live task strips, and pet terrain avoidance](./docs/assets/hero-studio.png)
+
 ---
 
 ## Easiest Install: Send Directly to Your AI
@@ -45,6 +47,18 @@ Your AI will automatically read [`AI_INSTALL.md`](./AI_INSTALL.md) (English) or 
 
 ---
 
+## Visual Preview & Architecture
+
+### Two-Tab Frosted Control Center & 4-State Robot Choreography
+
+![Two-tab frosted control popover and 4-state dual-robot choreography](./docs/assets/control-popover.png)
+
+### Dual-Agent Routing & WallpaperMachine Scheme 2 Sandbox Architecture
+
+![Local dual-agent routing and WallpaperMachine Scheme 2 sandbox architecture](./docs/assets/architecture-wallpaper.png)
+
+---
+
 ## Repository Structure
 
 ```text
@@ -54,6 +68,7 @@ Your AI will automatically read [`AI_INSTALL.md`](./AI_INSTALL.md) (English) or 
 ├── README.ja.md                          # Japanese documentation
 ├── AI_INSTALL.md                         # Deterministic AI auto-install playbook (English)
 ├── AI_INSTALL.zh-CN.md                   # Deterministic AI auto-install playbook (Simplified Chinese)
+├── docs/assets/                          # High-DPI README preview & architecture visuals
 ├── plugins/opencode-master/              # Antigravity master plugin (rules, /delegate skill, session state & parallel scheduler)
 ├── opencode-config/AGENTS.md             # OpenCode global speed rules (inlined agy-fast exact signatures)
 ├── obsidian-prism-addon/                 # First-party Obsidian Prism extensions (4 Ch27 files + 2 WallpaperMachine Scheme 2 files)
