@@ -37,6 +37,7 @@ const STREAM_MAX_BYTES = 28 * 1024;
 const STREAM_TRANSLATE_MAX_BYTES = 36 * 1024;
 const STREAM_TRANSLATE_WAIT_MS = 450;
 const STREAM_TRANSLATE_MAX_ITEMS = 8;
+const STREAM_TRANSLATE_PRIORITY_ITEMS = 3;
 const STREAM_TRANSLATE_CONCURRENCY = 3;
 const STREAM_TRANSLATE_CACHE_MAX = 256;
 const STREAM_ACTIVE_WINDOW_MS = 45 * 1000;
@@ -44,6 +45,7 @@ const SESSION_ID_RE = /^[a-zA-Z0-9_:-]{4,120}$/;
 const STATE_JOBS_MAX = 20;
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
 const CID_TAG_RE = /\[cid:([a-zA-Z0-9_-]{6,16})\]/i;
+const OPENCODE_PROCESS_CMD_RE = /\bopencode\b|opencode-parallel\.mjs/i;
 
 export function sanitizeConversationId(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
@@ -96,6 +98,10 @@ export function defaultIsPidAlive(pid) {
   } catch (err) {
     return err?.code === 'EPERM';
   }
+}
+
+export function defaultKillPid(pid, signal = 'SIGTERM') {
+  process.kill(pid, signal);
 }
 
 export function resolveOpenCodeBinary({ existsSync = fs.existsSync, homedir = os.homedir } = {}) {
@@ -241,12 +247,14 @@ export function readOpenCodeState(stateDir = DEFAULT_STATE_DIR, conversationId =
         const status = sanitizeShortStr(j.status, 32).toLowerCase();
         if (!name && !cwd && !status) continue;
         const jobStartedAtNum = Number(j.startedAt);
+        const jobPidNum = Number(j.pid);
         jobs.push({
           name,
           cwd,
           branch,
           model,
           status,
+          pid: Number.isSafeInteger(jobPidNum) && jobPidNum > 0 ? jobPidNum : null,
           startedAt: Number.isFinite(jobStartedAtNum) && jobStartedAtNum > 0 ? jobStartedAtNum : null,
           durationMs: toNonNegInt(j.durationMs),
         });
@@ -268,6 +276,23 @@ export function readOpenCodeState(stateDir = DEFAULT_STATE_DIR, conversationId =
     };
   } catch {
     return null;
+  }
+}
+
+function writeOpenCodeState(nextState, stateDir = DEFAULT_STATE_DIR, conversationId = '') {
+  const dir = resolveSessionDir(stateDir, conversationId);
+  fs.mkdirSync(dir, { recursive: true });
+  const targetPath = path.join(dir, 'state.json');
+  const tmpPath = path.join(
+    dir,
+    `.state.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(nextState), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
   }
 }
 
@@ -1191,6 +1216,8 @@ export function createOpenCodeStudioService({
   now = Date.now,
   execFile = execFileAsync,
   isPidAlive = defaultIsPidAlive,
+  verifyPidCommand,
+  killPid = defaultKillPid,
   currentPid = process.pid,
   existsSync = fs.existsSync,
   homedir = os.homedir,
@@ -1263,6 +1290,21 @@ export function createOpenCodeStudioService({
   const shouldQuerySqlite = Boolean(sqliteExecFile || dbPath || execFile === execFileAsync);
   const effectiveDbPath = dbPath || path.join(homedir(), '.local', 'share', 'opencode', 'opencode.db');
   const dbRunner = sqliteExecFile || execFile;
+  const defaultVerifyPidCommand = async (pid) => {
+    if (!Number.isSafeInteger(pid) || pid <= 1) return '';
+    try {
+      const res = await execFile('ps', ['-p', String(pid), '-o', 'command='], {
+        timeout: 1000,
+        maxBuffer: 16 * 1024,
+      });
+      return (typeof res === 'string' ? res : String(res?.stdout || '')).trim();
+    } catch {
+      return '';
+    }
+  };
+  const effectiveVerifyPidCommand =
+    typeof verifyPidCommand === 'function' ? verifyPidCommand : defaultVerifyPidCommand;
+  const effectiveKillPid = typeof killPid === 'function' ? killPid : defaultKillPid;
 
   function resolveSqliteBinary() {
     if (sqliteBin) return sqliteBin;
@@ -1595,6 +1637,114 @@ export function createOpenCodeStudioService({
     return { ok: true, conversationId: safeCid, selectedModel };
   }
 
+  async function stopTask({ conversationId = '', sessionId = '', pid } = {}) {
+    void sessionId;
+    const safeCid = sanitizeConversationId(conversationId);
+    const state = readOpenCodeState(stateDir, safeCid);
+    if (!state) {
+      return { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] };
+    }
+
+    const candidateSet = new Set();
+    if (Number.isSafeInteger(state.pid) && state.pid > 1 && state.pid !== currentPid) {
+      candidateSet.add(state.pid);
+    }
+    if (Array.isArray(state.jobs)) {
+      for (const job of state.jobs) {
+        if (
+          job &&
+          job.status === 'running' &&
+          Number.isSafeInteger(job.pid) &&
+          job.pid > 1 &&
+          job.pid !== currentPid
+        ) {
+          candidateSet.add(job.pid);
+        }
+      }
+    }
+
+    let targetPids;
+    if (pid !== undefined && pid !== null && pid !== '') {
+      const reqPid =
+        typeof pid === 'number'
+          ? pid
+          : (typeof pid === 'string' && /^\d+$/.test(pid.trim()) ? Number(pid.trim()) : NaN);
+      if (!Number.isSafeInteger(reqPid) || reqPid <= 1 || reqPid === currentPid || !candidateSet.has(reqPid)) {
+        return { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] };
+      }
+      targetPids = [reqPid];
+    } else {
+      targetPids = Array.from(candidateSet);
+    }
+
+    if (targetPids.length === 0) {
+      return { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] };
+    }
+
+    const stoppedPids = [];
+    for (const p of targetPids) {
+      if (!Number.isSafeInteger(p) || p <= 1 || p === currentPid) continue;
+      let alive = false;
+      try {
+        alive = Boolean(isPidAlive(p));
+      } catch {
+        alive = false;
+      }
+      if (!alive) continue;
+
+      let cmdLine = '';
+      try {
+        const rawCmd = await effectiveVerifyPidCommand(p);
+        cmdLine =
+          typeof rawCmd === 'string'
+            ? rawCmd
+            : (rawCmd && typeof rawCmd.stdout === 'string' ? rawCmd.stdout : '');
+      } catch {
+        cmdLine = '';
+      }
+      if (!OPENCODE_PROCESS_CMD_RE.test(cmdLine)) continue;
+
+      try {
+        await effectiveKillPid(p, 'SIGTERM');
+        stoppedPids.push(p);
+      } catch {}
+    }
+
+    if (stoppedPids.length === 0) {
+      return { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] };
+    }
+
+    const nextJobs = Array.isArray(state.jobs)
+      ? state.jobs.map((job) =>
+          job && job.status === 'running'
+            ? { ...job, status: 'stopped', pid: null }
+            : { ...job }
+        )
+      : [];
+    const nextState = {
+      conversationId: safeCid || state.conversationId || '',
+      status: 'idle',
+      task: state.task || '',
+      model: state.model || '',
+      branch: state.branch || '',
+      cwd: state.cwd || '',
+      startedAt: state.startedAt || null,
+      pid: null,
+      lastError: 'stopped_by_user',
+      updatedAt: now(),
+      jobs: nextJobs,
+    };
+    writeOpenCodeState(nextState, stateDir, safeCid);
+    pgrepCache = { checkedAt: 0, running: false, inFlight: null };
+    tasksCache = { fetchedAt: 0, value: null, inFlight: null };
+    streamCache.clear();
+    const scopeKey = safeCid || '__global__';
+    untrackedStartedByCid.delete(scopeKey);
+    dbPromotedByCid.delete(scopeKey);
+
+    return { ok: true, stopped: true, stoppedPids };
+  }
+
   async function attachReasoningTranslations(
     parsedItems,
     { translator, translateMode = 'machine', targetLang = 'zh-CN' } = {}
@@ -1625,16 +1775,19 @@ export function createOpenCodeStudioService({
       return { items: parsedItems, stillTranslatingItemKeys: new Set() };
     }
 
-    const pendingPromises = new Set();
-    for (const idx of eligibleIndicesDesc) {
+    const uncachedIndicesDesc = eligibleIndicesDesc.filter((idx) => {
       const meta = metaByIndex.get(idx);
-      if (!meta || translationCache.has(meta.key)) continue;
+      return Boolean(meta && !translationCache.has(meta.key));
+    });
+    const priorityIndices = uncachedIndicesDesc.slice(0, STREAM_TRANSLATE_PRIORITY_ITEMS);
+    const secondaryIndices = uncachedIndicesDesc.slice(STREAM_TRANSLATE_PRIORITY_ITEMS);
+
+    const enqueueTranslation = (idx) => {
+      const meta = metaByIndex.get(idx);
+      if (!meta || translationCache.has(meta.key)) return null;
       const existing = translationInFlight.get(meta.key);
-      if (existing) {
-        pendingPromises.add(existing);
-        continue;
-      }
-      if (!canTranslate) continue;
+      if (existing) return existing;
+      if (!canTranslate) return null;
 
       const epoch = translationEpoch;
       let task;
@@ -1659,14 +1812,23 @@ export function createOpenCodeStudioService({
           }
         });
       translationInFlight.set(meta.key, task);
-      pendingPromises.add(task);
+      return task;
+    };
+
+    const priorityPromises = new Set();
+    for (const idx of priorityIndices) {
+      const task = enqueueTranslation(idx);
+      if (task) priorityPromises.add(task);
+    }
+    for (const idx of secondaryIndices) {
+      enqueueTranslation(idx);
     }
 
-    if (pendingPromises.size > 0 && effectiveTranslateWaitMs > 0) {
+    if (priorityPromises.size > 0 && effectiveTranslateWaitMs > 0) {
       let timer = null;
       try {
         await Promise.race([
-          Promise.allSettled(Array.from(pendingPromises)),
+          Promise.allSettled(Array.from(priorityPromises)),
           new Promise((resolve) => {
             timer = setTimeout(resolve, effectiveTranslateWaitMs);
             if (typeof timer?.unref === 'function') timer.unref();
@@ -1710,7 +1872,7 @@ export function createOpenCodeStudioService({
     const task = (async () => {
       const bin = resolveSqliteBinary();
       const sessionSql = [
-        'SELECT id, title, directory, model, time_created, time_updated, time_busy, time_idle, idle_outcome',
+        'SELECT id, title, directory, model, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, time_created, time_updated, time_busy, time_idle, idle_outcome',
         'FROM session_v2',
         `WHERE id = '${safeSessionId}' AND time_archived IS NULL`,
         'LIMIT 1;',
@@ -1802,6 +1964,15 @@ export function createOpenCodeStudioService({
       const status = isActive
         ? 'running'
         : (idleOutcome && idleOutcome !== 'succeeded' && idleOutcome !== 'completed' ? 'failed' : 'done');
+      const totalTokens =
+        toNonNegInt(sessionRow.tokens_input) +
+        toNonNegInt(sessionRow.tokens_output) +
+        toNonNegInt(sessionRow.tokens_reasoning) +
+        toNonNegInt(sessionRow.tokens_cache_read);
+      const durationMs = Math.max(
+        0,
+        (isActive ? nowMs : (timeIdle || timeUpdated || nowMs)) - (timeBusy || timeCreated || nowMs)
+      );
       const dirKey = normalizeDirKey(sanitizeShortStr(sessionRow.directory, 240));
       const repo = dirKey ? path.basename(dirKey) : '';
       const cleanTitle = cleanStreamText(stripCidTag(sanitizeShortStr(sessionRow.title, 180)), 120, false);
@@ -1813,6 +1984,8 @@ export function createOpenCodeStudioService({
           title: cleanTitle || repo || 'OpenCode 任务',
           model: formatTaskModel(sessionRow.model),
           status,
+          totalTokens,
+          durationMs,
           timeCreated,
           timeUpdated,
           timeBusy,
@@ -1928,6 +2101,7 @@ export function createOpenCodeStudioService({
     getStatus,
     setEnabled,
     setModel,
+    stopTask,
     getSessionStream,
     checkPgrepRunning,
     fetchQuota,
@@ -2069,6 +2243,22 @@ export async function handleOpenCodeStudioBinding(
           conversationId,
           limit: actionPayload.limit,
         });
+      }
+    } else if (action === 'stop-task') {
+      const stopRes = await svc.stopTask({
+        conversationId,
+        sessionId: actionPayload.sessionId,
+        pid: actionPayload.pid,
+      });
+      if (!stopRes.ok) {
+        result = stopRes;
+      } else {
+        broadcastPatch = conversationId ? { conversationId, refresh: true } : { refresh: true };
+        result = {
+          ...(await svc.getStatus({ conversationId })),
+          stopped: true,
+          stoppedPids: stopRes.stoppedPids,
+        };
       }
     }
   } catch (err) {

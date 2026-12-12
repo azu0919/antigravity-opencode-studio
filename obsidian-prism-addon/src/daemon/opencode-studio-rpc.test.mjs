@@ -1739,3 +1739,390 @@ test('handleOpenCodeStudioBinding resolves ensureThoughtService and passes trans
   assert.equal(seenCalls[2].translator, overrideTranslator);
 });
 
+test('stopTask enforces security boundaries, signals verified OpenCode PIDs, resets state atomically, and invalidates caches', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  fs.writeFileSync(fakeDb, '');
+  let clock = 1_750_000_000_000;
+  try {
+    const cid = 'conv_stop_1';
+    const sessionDir = path.join(dir, 'sessions', cid);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const stateFile = path.join(sessionDir, 'state.json');
+
+    const writeState = (obj) => fs.writeFileSync(stateFile, JSON.stringify(obj), 'utf8');
+    const killed = [];
+    const verified = [];
+    let pgrepCalls = 0;
+    let sqliteCalls = 0;
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      currentPid: 99999,
+      isPidAlive: (pid) => pid === 41001 || pid === 41002 || pid === 41003 || pid === 41004 || pid === 55555,
+      verifyPidCommand: async (pid) => {
+        verified.push(pid);
+        if (pid === 41001) return '/opt/homebrew/bin/opencode run --auto -m google-ai-plan/gemini-4-neon';
+        if (pid === 41002) return 'node /Users/tester/scripts/opencode-parallel.mjs --manifest x.json';
+        if (pid === 41003) return '/bin/zsh -c sleep 100';
+        if (pid === 41004) return '/opt/homebrew/bin/opencode run --auto';
+        if (pid === 55555) return '/opt/homebrew/bin/opencode run --auto';
+        return '';
+      },
+      killPid: (pid, signal) => {
+        killed.push({ pid, signal });
+      },
+      execFile: async (bin) => {
+        if (bin === 'pgrep') {
+          pgrepCalls += 1;
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: JSON.stringify({ tokens: {} }), stderr: '' };
+      },
+      sqliteExecFile: async () => {
+        sqliteCalls += 1;
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    // 1. Missing state -> no_stoppable_task
+    const noState = await svc.stopTask({ conversationId: cid });
+    assert.deepEqual(noState, { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] });
+    assert.equal(killed.length, 0);
+
+    // 2. Non-opencode PID is rejected without signaling or mutating state.json
+    writeState({
+      conversationId: cid,
+      status: 'running',
+      task: 'Spoofed PID',
+      pid: 41003,
+      updatedAt: clock,
+    });
+    const nonOc = await svc.stopTask({ conversationId: cid });
+    assert.deepEqual(nonOc, { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] });
+    assert.equal(killed.length, 0);
+    assert.equal(readOpenCodeState(dir, cid).status, 'running');
+
+    // 3. Seed state with state.pid + running/done jobs (and verify readOpenCodeState preserves job.pid)
+    writeState({
+      conversationId: cid,
+      status: 'collab',
+      task: 'Parallel run',
+      pid: 41001,
+      startedAt: clock - 5000,
+      updatedAt: clock - 1000,
+      jobs: [
+        { name: 'w1', cwd: '/tmp/a', status: 'running', pid: 41002 },
+        { name: 'w2', cwd: '/tmp/b', status: 'running', pid: 41003 },
+        { name: 'w3', cwd: '/tmp/c', status: 'done', pid: 41004 },
+      ],
+    });
+    const parsedSt = readOpenCodeState(dir, cid);
+    assert.equal(parsedSt.jobs[0].pid, 41002);
+    assert.equal(parsedSt.jobs[2].pid, 41004);
+
+    // Foreign / untracked / invalid / currentPid rejected
+    for (const badPid of [55555, 41004, 1, 0, -5, 99999, 'abc']) {
+      const rej = await svc.stopTask({ conversationId: cid, pid: badPid });
+      assert.deepEqual(rej, { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] });
+    }
+    assert.equal(killed.length, 0);
+
+    // Prime pgrepCache and tasksCache so we can verify invalidation
+    await svc.checkPgrepRunning();
+    await svc.fetchDbTasks(false);
+    assert.equal(pgrepCalls, 1);
+    assert.equal(sqliteCalls, 1);
+
+    // 4. Stop conversation stops verified opencode PIDs (41001, 41002), skips non-opencode 41003 & done 41004
+    clock += 200;
+    const okRes = await svc.stopTask({ conversationId: cid });
+    assert.deepEqual(okRes, { ok: true, stopped: true, stoppedPids: [41001, 41002] });
+    assert.deepEqual(killed, [
+      { pid: 41001, signal: 'SIGTERM' },
+      { pid: 41002, signal: 'SIGTERM' },
+    ]);
+
+    // State atomically reset to idle with stopped_by_user and running jobs marked stopped
+    const afterSt = readOpenCodeState(dir, cid);
+    assert.equal(afterSt.status, 'idle');
+    assert.equal(afterSt.pid, null);
+    assert.equal(afterSt.lastError, 'stopped_by_user');
+    assert.equal(afterSt.updatedAt, clock);
+    assert.equal(afterSt.jobs[0].status, 'stopped');
+    assert.equal(afterSt.jobs[1].status, 'stopped');
+    assert.equal(afterSt.jobs[2].status, 'done');
+    const tmpLeftovers = fs.readdirSync(sessionDir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(tmpLeftovers, []);
+
+    // Caches invalidated immediately (without advancing clock beyond TTL)
+    await svc.checkPgrepRunning();
+    await svc.fetchDbTasks(false);
+    assert.equal(pgrepCalls, 2);
+    assert.equal(sqliteCalls, 2);
+
+    // 5. Explicit tracked PID restricts signal to that PID only
+    killed.length = 0;
+    writeState({
+      conversationId: cid,
+      status: 'collab',
+      pid: 41001,
+      updatedAt: clock,
+      jobs: [{ name: 'w1', cwd: '/tmp/a', status: 'running', pid: 41002 }],
+    });
+    const singleRes = await svc.stopTask({ conversationId: cid, pid: 41002 });
+    assert.deepEqual(singleRes, { ok: true, stopped: true, stoppedPids: [41002] });
+    assert.deepEqual(killed, [{ pid: 41002, signal: 'SIGTERM' }]);
+
+    // 6. Default verifyPidCommand queries ps -p <pid> -o command= via execFile
+    const psCalls = [];
+    const defaultVerifySvc = createOpenCodeStudioService({
+      stateDir: dir,
+      now: () => clock,
+      isPidAlive: (pid) => pid === 42001,
+      execFile: async (bin, args) => {
+        psCalls.push({ bin, args });
+        return { stdout: '/Users/tester/.local/bin/opencode run --auto\n', stderr: '' };
+      },
+      killPid: () => {},
+    });
+    writeState({ conversationId: cid, status: 'running', pid: 42001, updatedAt: clock });
+    const psRes = await defaultVerifySvc.stopTask({ conversationId: cid });
+    assert.deepEqual(psRes, { ok: true, stopped: true, stoppedPids: [42001] });
+    assert.deepEqual(psCalls, [{ bin: 'ps', args: ['-p', '42001', '-o', 'command='] }]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleOpenCodeStudioBinding handles stop-task, returns status + stoppedPids, and broadcasts refresh on success only', async () => {
+  const stopCalls = [];
+  let nextStopResult = { ok: true, stopped: true, stoppedPids: [43210] };
+  const svc = {
+    async stopTask(args) {
+      stopCalls.push(args);
+      return nextStopResult;
+    },
+    async getStatus({ conversationId }) {
+      return { ok: true, conversationId, opencodeRunning: false, lastError: 'stopped_by_user' };
+    },
+  };
+
+  const evals = [];
+  const sendFireAndForgetEval = async (session, expr, ctxId) => {
+    evals.push({ sessionId: session.id, expr, ctxId });
+  };
+  const entryA = { session: { id: 'A', closed: false }, sidebarDocument: 1 };
+  const entryB = { session: { id: 'B', closed: false }, sidebarDocument: 1 };
+  const rpc = {
+    getCdp: () => ({ readConfig: () => ({ opencodeStudio: 'on' }), shouldEnableOpenCodeStudio: () => true }),
+    sessionRegistry: { sessions: new Map([['A', entryA], ['B', entryB]]) },
+  };
+
+  const okRes = await handleOpenCodeStudioBinding(
+    rpc,
+    entryA,
+    JSON.stringify({
+      id: 201,
+      action: 'stop-task',
+      payload: { conversationId: 'conv_stop_rpc', sessionId: 'ses_abc1', pid: 43210 },
+    }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      resolveTrustedBroadcastContextId: () => ({ ok: true, contextId: 20 }),
+      sendFireAndForgetEval,
+      service: svc,
+    }
+  );
+  assert.deepEqual(stopCalls[0], { conversationId: 'conv_stop_rpc', sessionId: 'ses_abc1', pid: 43210 });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.stopped, true);
+  assert.deepEqual(okRes.stoppedPids, [43210]);
+  assert.equal(okRes.opencodeRunning, false);
+  assert.equal(evals.length, 2);
+  assert.equal(evals[1].sessionId, 'B');
+  assert.match(evals[1].expr, /"conversationId":"conv_stop_rpc"/);
+  assert.match(evals[1].expr, /"refresh":true/);
+
+  // Failure returns error and does not broadcast
+  evals.length = 0;
+  nextStopResult = { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] };
+  const errRes = await handleOpenCodeStudioBinding(
+    rpc,
+    entryA,
+    JSON.stringify({ id: 202, action: 'stop-task', payload: { conversationId: 'conv_stop_rpc' } }),
+    10,
+    {
+      isTrustedHostContext: () => true,
+      resolveTrustedBroadcastContextId: () => ({ ok: true, contextId: 20 }),
+      sendFireAndForgetEval,
+      service: svc,
+    }
+  );
+  assert.deepEqual(errRes, { ok: false, error: 'no_stoppable_task', stopped: false, stoppedPids: [] });
+  assert.equal(evals.length, 1);
+  assert.equal(evals[0].sessionId, 'A');
+});
+
+test('getSessionStream prioritizes newest 3 uncached reasoning items and exposes session totalTokens & durationMs', async () => {
+  const dir = makeTempDir();
+  const fakeDb = path.join(dir, 'opencode.db');
+  fs.writeFileSync(fakeDb, '');
+  let clock = 1_750_000_000_000;
+
+  try {
+    let seenSessionSql = '';
+    const activeSessionRow = {
+      id: 'ses_prio_1',
+      title: '[cid:conv_pri] Priority translation',
+      directory: '/tmp/repo-pri',
+      model: 'google-ai-plan/gemini-4-neon#xhigh',
+      tokens_input: 1200,
+      tokens_output: 340,
+      tokens_reasoning: 560,
+      tokens_cache_read: 900,
+      time_created: clock - 30_000,
+      time_updated: clock - 1_000,
+      time_busy: clock - 20_000,
+      time_idle: 0,
+      idle_outcome: '',
+    };
+    const doneSessionRow = {
+      id: 'ses_done_1',
+      title: '[cid:conv_pri] Finished session',
+      directory: '/tmp/repo-pri',
+      model: 'google-ai-plan/gemini-4-neon',
+      tokens_input: 500,
+      tokens_output: 100,
+      tokens_reasoning: 50,
+      tokens_cache_read: 350,
+      time_created: clock - 50_000,
+      time_updated: clock - 10_000,
+      time_busy: clock - 45_000,
+      time_idle: clock - 12_000,
+      idle_outcome: 'succeeded',
+    };
+    const partRows = [1, 2, 3, 4, 5, 6].map((n) => ({
+      message_id: 'm1',
+      ordinal: n - 1,
+      type: 'reasoning',
+      call_id: null,
+      time_created: clock - (10_000 - n * 1000),
+      time_updated: clock - (9_500 - n * 1000),
+      data: JSON.stringify({ type: 'reasoning', text: `**Thought ${n}**\n\nInspecting part ${n}` }),
+    }));
+
+    const svc = createOpenCodeStudioService({
+      stateDir: dir,
+      dbPath: fakeDb,
+      now: () => clock,
+      isPidAlive: () => false,
+      translateWaitMs: 400,
+      sqliteExecFile: async (_bin, args) => {
+        const sql = args[args.length - 1];
+        if (sql.includes('FROM session_v2')) {
+          seenSessionSql = sql;
+          if (sql.includes("'ses_done_1'")) return { stdout: JSON.stringify([doneSessionRow]), stderr: '' };
+          return { stdout: JSON.stringify([activeSessionRow]), stderr: '' };
+        }
+        if (sql.includes('FROM session_part')) return { stdout: JSON.stringify(partRows), stderr: '' };
+        return { stdout: '[]', stderr: '' };
+      },
+    });
+
+    const callOrder = [];
+    const pendingSecondary = [];
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    const translator = {
+      translateThought({ text }) {
+        const m = /^\*\*Thought (\d+)\*\*/.exec(text);
+        const n = m ? Number(m[1]) : 0;
+        callOrder.push(n);
+        activeCount += 1;
+        if (activeCount > maxConcurrent) maxConcurrent = activeCount;
+        // Newest 3 (6, 5, 4) resolve quickly; secondary (3, 2, 1) wait for explicit release
+        if (n >= 4) {
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              activeCount -= 1;
+              resolve({ ok: true, text: `**思考 ${n}**\n\n检查部分 ${n}` });
+            }, 10);
+          });
+        }
+        return new Promise((resolve) => {
+          pendingSecondary.push(() => {
+            activeCount -= 1;
+            resolve({ ok: true, text: `**思考 ${n}**\n\n检查部分 ${n}` });
+          });
+        });
+      },
+    };
+
+    const t0 = Date.now();
+    const res1 = await svc.getSessionStream({
+      sessionId: 'ses_prio_1',
+      conversationId: 'conv_pri_full',
+      translate: true,
+      translator,
+    });
+    const elapsed = Date.now() - t0;
+
+    // SQL fetches token fields and exposes totalTokens & live durationMs
+    assert.match(seenSessionSql, /tokens_input/);
+    assert.match(seenSessionSql, /tokens_output/);
+    assert.match(seenSessionSql, /tokens_reasoning/);
+    assert.match(seenSessionSql, /tokens_cache_read/);
+    assert.equal(res1.ok, true);
+    assert.equal(res1.session.totalTokens, 3000);
+    assert.equal(res1.session.durationMs, 20_000);
+
+    // Returned immediately after newest 3 priority items resolved (well before 400ms wait timeout)
+    assert.ok(elapsed < 250, `Expected priority-3 early return (<250ms), got ${elapsed}ms`);
+    assert.deepEqual(callOrder.slice(0, 3), [6, 5, 4]);
+    assert.ok(maxConcurrent <= 3, `Expected concurrency <= 3, got ${maxConcurrent}`);
+    assert.equal(res1.translating, true);
+    assert.equal(res1.items[5].titleZh, '思考 6');
+    assert.equal(res1.items[4].titleZh, '思考 5');
+    assert.equal(res1.items[3].titleZh, '思考 4');
+    assert.equal(res1.items[2].titleZh, undefined);
+    assert.equal(res1.items[1].titleZh, undefined);
+    assert.equal(res1.items[0].titleZh, undefined);
+
+    // Release remaining secondary translations and verify cache pickup on next poll
+    while (pendingSecondary.length > 0) pendingSecondary.shift()();
+    await new Promise((r) => setTimeout(r, 20));
+    while (pendingSecondary.length > 0) pendingSecondary.shift()();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const res2 = await svc.getSessionStream({
+      sessionId: 'ses_prio_1',
+      conversationId: 'conv_pri_full',
+      translate: true,
+      translator,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.translating, false);
+    assert.ok(maxConcurrent <= 3);
+    for (let i = 0; i < 6; i += 1) {
+      assert.equal(res2.items[i].titleZh, `思考 ${i + 1}`);
+      assert.equal(res2.items[i].bodyZh, `检查部分 ${i + 1}`);
+    }
+
+    // Completed session computes totalTokens and durationMs from timeIdle - timeBusy
+    const doneRes = await svc.getSessionStream({
+      sessionId: 'ses_done_1',
+      conversationId: 'conv_pri_full',
+    });
+    assert.equal(doneRes.ok, true);
+    assert.equal(doneRes.session.status, 'done');
+    assert.equal(doneRes.session.totalTokens, 1000);
+    assert.equal(doneRes.session.durationMs, 33_000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

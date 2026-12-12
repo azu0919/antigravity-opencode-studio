@@ -210,7 +210,7 @@ test('patchObsidianPrism upgrades v1.1 patched ui-runtime.js in place without ov
   }
 });
 
-test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3 to 4 actions in place without overwriting backup', () => {
+test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3-action and 4-action sets to 5 actions in place without overwriting backup', () => {
   const { dir, originals } = makeMockPrismDir();
   try {
     patchObsidianPrism({ prismDir: dir });
@@ -218,44 +218,50 @@ test('patchObsidianPrism upgrades OPENCODE_STUDIO_ALLOWED_ACTIONS from 3 to 4 ac
     const bakConstantsPath = path.join(dir, BACKUP_DIR_NAME, 'src/daemon/constants.mjs');
     assert.equal(fs.readFileSync(bakConstantsPath, 'utf8'), originals['src/daemon/constants.mjs']);
 
-    const legacy3Actions = [
-      "export const COMPOSER_DRAFTS_BINDING = '__agPrismComposerDraftsRpc';",
-      "export const OPENCODE_STUDIO_BINDING = '__agPrismOpenCodeStudioRpc';",
-      'export const COMPOSER_DRAFTS_ALLOWED_ACTIONS = new Set([',
-      "  'drafts-load',",
-      "  'drafts-upsert',",
-      "  'drafts-delete',",
-      "  'drafts-clear',",
-      ']);',
-      '',
-      'export const OPENCODE_STUDIO_MAX_PAYLOAD = 16384;',
-      'export const OPENCODE_STUDIO_ALLOWED_ACTIONS = new Set([',
-      "  'get-status',",
-      "  'set-enabled',",
-      "  'set-model',",
-      ']);',
-      '',
-    ].join('\n');
-    fs.writeFileSync(constantsPath, legacy3Actions, 'utf8');
+    const makeLegacyConstants = (actions) =>
+      [
+        "export const COMPOSER_DRAFTS_BINDING = '__agPrismComposerDraftsRpc';",
+        "export const OPENCODE_STUDIO_BINDING = '__agPrismOpenCodeStudioRpc';",
+        'export const COMPOSER_DRAFTS_ALLOWED_ACTIONS = new Set([',
+        "  'drafts-load',",
+        "  'drafts-upsert',",
+        "  'drafts-delete',",
+        "  'drafts-clear',",
+        ']);',
+        '',
+        'export const OPENCODE_STUDIO_MAX_PAYLOAD = 16384;',
+        'export const OPENCODE_STUDIO_ALLOWED_ACTIONS = new Set([',
+        ...actions.map((a) => `  '${a}',`),
+        ']);',
+        '',
+      ].join('\n');
 
-    const upgraded = patchObsidianPrism({ prismDir: dir });
-    assert.deepEqual(
-      upgraded.patchedFiles.map((p) => p.file),
-      ['src/daemon/constants.mjs']
-    );
-    const updatedContent = fs.readFileSync(constantsPath, 'utf8');
-    assert.match(updatedContent, /'get-status'/);
-    assert.match(updatedContent, /'set-enabled'/);
-    assert.match(updatedContent, /'set-model'/);
-    assert.match(updatedContent, /'get-session-stream'/);
-    assert.equal(updatedContent.match(/OPENCODE_STUDIO_ALLOWED_ACTIONS/g)?.length, 1);
+    for (const legacyActions of [
+      ['get-status', 'set-enabled', 'set-model'],
+      ['get-status', 'set-enabled', 'set-model', 'get-session-stream'],
+    ]) {
+      fs.writeFileSync(constantsPath, makeLegacyConstants(legacyActions), 'utf8');
 
-    // Backup must still preserve original upstream content
-    assert.equal(fs.readFileSync(bakConstantsPath, 'utf8'), originals['src/daemon/constants.mjs']);
+      const upgraded = patchObsidianPrism({ prismDir: dir });
+      assert.deepEqual(
+        upgraded.patchedFiles.map((p) => p.file),
+        ['src/daemon/constants.mjs']
+      );
+      const updatedContent = fs.readFileSync(constantsPath, 'utf8');
+      assert.match(updatedContent, /'get-status'/);
+      assert.match(updatedContent, /'set-enabled'/);
+      assert.match(updatedContent, /'set-model'/);
+      assert.match(updatedContent, /'get-session-stream'/);
+      assert.match(updatedContent, /'stop-task'/);
+      assert.equal(updatedContent.match(/OPENCODE_STUDIO_ALLOWED_ACTIONS/g)?.length, 1);
 
-    // Re-running patch is idempotent
-    const second = patchObsidianPrism({ prismDir: dir });
-    assert.equal(second.patchedFiles.length, 0);
+      // Backup must still preserve original upstream content
+      assert.equal(fs.readFileSync(bakConstantsPath, 'utf8'), originals['src/daemon/constants.mjs']);
+
+      // Re-running patch is idempotent
+      const second = patchObsidianPrism({ prismDir: dir });
+      assert.equal(second.patchedFiles.length, 0);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
