@@ -192,6 +192,11 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       '  );',
       '}',
     ].join('\n'),
+    'vendor/wallpaper/optics-css-stages.js': [
+      'const STAGE_CSS_RULES = [',
+      '    `:is(body[data-has-browser-hole="true"],body[data-has-drawer-browser-hole="true"],html[data-ag-prism-wallpaper-hole="1"]) :is(${WPR},#ag-prism-wp-split-curtain,${PLQ}){display:none!important;visibility:hidden!important;opacity:0!important}`,',
+      '];',
+    ].join('\n'),
     'vendor/wallpaper/optics-vars-applier.js': [
       'export function applyVars(rt) {',
       "  const isVid = rt.mediaTag === 'VIDEO', isLive = rt.mediaTag === 'LIVE_SCENE',",
@@ -249,7 +254,8 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       '}',
     ].join('\n'),
     'vendor/wallpaper/runtime-dom.js': [
-      'function createDom(rt, doc, C) {',
+      'function createDom(ctx) {',
+      '    const { win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive: isHole, shouldPauseDynamic: isPaused } = ctx;',
       "  const skipProc = (rt.mediaTag === 'VIDEO' && rt.renderMode !== 'fallback-builtin');",
       "  const isVL = rt.mediaTag === 'VIDEO' || rt.mediaTag === 'LIVE_SCENE', x = 1;",
       '  function applyLifecycle(paused) {',
@@ -276,10 +282,24 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       '  function attachFx(bgCanvas) {',
       "      if (!bgCanvas || rt.mediaTag === 'IMG' || rt.mediaTag === 'VIDEO') { releaseFxCanvas(); return; }",
       '  }',
-      '  function syncHoleAvoidance(hole, prev) {',
-      '      if (hole) applyCssVars();',
-      "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();",
-      '  }',
+      '    function syncHoleAvoidance() {',
+      '      if (rt.destroyed) return false;',
+      '      const hole = isHole(), h = doc.documentElement;',
+      '      if (!rt.state.enabled) { h?.removeAttribute?.(C.WALLPAPER_HOLE_ATTR); syncWpLiveAttr(); return hole; }',
+      "      if (h) { setAD(h, C.WALLPAPER_HOLE_ATTR, hole ? '1' : null); if (hole && rt.peekActive) { rt.peekActive = false; h.removeAttribute?.(C.WALLPAPER_PEEK_ATTR); } }",
+      '      syncWpLiveAttr();',
+      '      if (rt.rootEl) {',
+      '        rt.rootEl.hidden = hole;',
+      "        if (hole) { rt.rootEl.setAttribute('data-hole-hidden', '1'); if (rt.rootEl.style) rt.rootEl.style.display = 'none'; }",
+      "        else { rt.rootEl.removeAttribute('data-hole-hidden'); if (rt.rootEl.style) rt.rootEl.style.display = ''; }",
+      '      }',
+      '      if (rt.splitCurtainEl) rt.splitCurtainEl.hidden = hole || !rt.splitActive;',
+      '      rt.homePlaque.syncVisibilityOnly(hole);',
+      '      const prev = rt.lastHoleState; rt.lastHoleState = hole;',
+      '      if (hole) { syncBrandPriorityVars(false, null); rt.livingStage.stopAmbilight(false); rt.procEngine?.pause?.(true); rt.stageBridge?.syncLifecycle?.(true); }',
+      '      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();',
+      '      return hole;',
+      '    }',
       '  return {',
       '    skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx,',
       '      syncProceduralState, ensureSplitCurtain, unmountSplitCurtain, setSplit, syncVideoPlayback,',
@@ -372,25 +392,37 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
       '}',
     ].join('\n'),
     'vendor/wallpaper/wallpaper-client.js': [
+      '  const BASE_CSS = [',
+      `    'html[data-ag-prism-wallpaper="on"]:not([data-ag-prism-wallpaper-hole="1"])>body:not([data-has-browser-hole="true"]):not([data-has-drawer-browser-hole="true"]){background:transparent!important;background-color:transparent!important;}',`,
+      `    'html[data-ag-prism-wallpaper="on"]:not([data-ag-prism-wallpaper-hole="1"]) :is(.agy-shell,.agy-inset-shell,.agy-sheet,[data-ag-cs-home-sheet="1"],[data-main-content-body]):not([data-has-browser-hole="true"]):not([data-has-drawer-browser-hole="true"]){background:transparent!important;background-color:transparent!important;}',`,
+      `    'html[data-ag-prism-wallpaper="on"]:not([data-ag-prism-wallpaper-hole="1"]) [data-testid="plugin-theme-home-wallpaper"],html[data-ag-prism-wallpaper="on"]:not([data-ag-prism-wallpaper-hole="1"]) .ag-cs-ripple-host{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}',`,
+      `    'body[data-has-browser-hole="true"] #ag-prism-wallpaper-root,body[data-has-drawer-browser-hole="true"] #ag-prism-wallpaper-root,html[data-ag-prism-wallpaper-hole="1"] #ag-prism-wallpaper-root{display:none!important;visibility:hidden!important;opacity:0!important;}',`,
+      "  ].join('');",
       "const t1 = oneOf(src.mediaType, ['image', 'video', 'scene', 'live-scene'], '');",
       "const t2 = oneOf(n.mediaType, ['image', 'video', 'scene', 'live-scene', ''], p.mediaType || '');",
       "const MUT_ACT = new Set(['we-scene-switch-mode', 'we-scene-apply-baked']);",
     ].join('\n'),
     'vendor/wallpaper/wallpaper-runtime.js': [
+      '  const NOOP_ADMIRE = Object.freeze({ setAdmire: RET_FALSE, onDocDblClick: NOOP, onDocPointerDown: NOOP, handleWindowBlur: NOOP, handleKeyDown: RET_FALSE, handleKeyUp: NOOP, cleanup: NOOP });',
       'function initRuntime() {',
       '  const rt = {',
       '      videoRetryCount: 0, videoRetryTimer: null, videoLoadTimer: null, videoResampleTimer: null, videoPausedByRule: false,',
       '  };',
+      "    const isBrowserHoleActive = () => { const b = doc.body; return !!(b?.getAttribute && (b.getAttribute('data-has-browser-hole') === 'true' || b.getAttribute('data-has-drawer-browser-hole') === 'true')); };",
+      '      rt.layoutThrottleTimer = setTimeout(() => { rt.layoutThrottleTimer = null; if (!alive()) return; refreshLayout(); if (!onlyIfChanged || rt.lastLayoutChanged) rt.dom.applyCssVars({ batch: true }); }, isInThemeTransition() ? Math.max(base, 400) : base);',
+      '    const helperCtx = { win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive, shouldPauseDynamic, refreshLayout, syncParallaxListener, styleId: C.WALLPAPER_STYLE_ID };',
       "  if (rt.mediaTag !== 'VIDEO') { rt.procEngine?.setPointer?.(nx.nx, nx.ny); }",
       "  const ls=spec.liveScene,wantTag=spec.kind==='builtin'?'CANVAS':spec.kind==='live-scene'?'LIVE_SCENE':spec.mediaType==='video'?'VIDEO':'IMG';",
       "        if(wantTag==='VIDEO'){",
       "          if(typeof el.readyState==='number')rt.videoLoadTimer=setTimeout(()=>{if(isCur(el)&&el.readyState<2&&!shouldPauseDynamic())onVF();},VIDEO_LOAD_TIMEOUT_MS);",
       '        }',
+      '    const onWindowResize = () => { if (alive()) { scheduleLayoutRefresh(48); rt.stageBridge?.resize?.(); dom.syncProceduralState(true); syncSceneViewport(); } };',
       '    const onRouteChange = () => { if (alive()) scheduleLayoutRefresh(60); };',
       '      rt.sceneFollowupTimer = setTimeout(() => { rt.sceneFollowupTimer = null; if (alive()) { refreshLayout(); if (rt.lastLayoutChanged) dom.applyCssVars(); else livingStage.syncMicaLoop?.(); } }, 280);',
       "    const WIN_EVENTS = [['blur', onWindowBlur], ['focus', onWindowFocus], ['resize', onWindowResize, { passive: true }], ['popstate', onRouteChange], ['hashchange', onRouteChange], ['message', onWindowMessage], ['ag-prism-theme-switch', onThemeSwitch], ['ag-prism-rm-change', onPerfOrRmChange], ['ag-prism-perf-mode-change', onPerfOrRmChange], ['ag-prism-composer-geom-dirty', onComposerGeomDirty]];",
       '  return { rt, wantTag, WIN_EVENTS };',
       '}',
+      "  if (typeof module === 'object' && module.exports) module.exports = { createWallpaperRuntime, releaseVideoElement };",
     ].join('\n'),
     'vendor/wallpaper/wallpaper-service.mjs': [
       'import {',
@@ -465,14 +497,14 @@ function makeMockPrismDir({ withCh27Constants = false } = {}) {
 test('patchWallpaperMachine dryRun, patch, idempotency, and byte-for-byte unpatch roundtrip', () => {
   const { dir, files } = makeMockPrismDir({ withCh27Constants: true });
   try {
-    assert.equal(WALLPAPER_HOOK_SPECS.length, 21);
+    assert.equal(WALLPAPER_HOOK_SPECS.length, 22);
 
-    // 1. dryRun reports all 21 files to patch without mutating disk
+    // 1. dryRun reports all 22 files to patch without mutating disk
     const dry = patchWallpaperMachine({ prismDir: dir, dryRun: true });
     assert.equal(dry.ok, true);
     assert.equal(dry.dryRun, true);
     assert.equal(dry.copiedFiles.length, WALLPAPER_ADDON_FILES.length);
-    assert.equal(dry.patchedFiles.length, 21);
+    assert.equal(dry.patchedFiles.length, 22);
     assert.equal(dry.alreadyPatchedFiles.length, 0);
     assert.equal(fs.existsSync(path.join(dir, WALLPAPER_BACKUP_DIR_NAME)), false);
     assert.equal(fs.existsSync(path.join(dir, '.bundle-cache', 'ch-wallpaper.json')), true);
@@ -484,10 +516,10 @@ test('patchWallpaperMachine dryRun, patch, idempotency, and byte-for-byte unpatc
       assert.equal(fs.readFileSync(path.join(dir, spec.relPath), 'utf8'), files[spec.relPath]);
     }
 
-    // 2. First real patch patches all 21 files, copies both addon files, creates backup dir, clears both caches
+    // 2. First real patch patches all 22 files, copies both addon files, creates backup dir, clears both caches
     const res1 = patchWallpaperMachine({ prismDir: dir });
     assert.equal(res1.ok, true);
-    assert.equal(res1.patchedFiles.length, 21);
+    assert.equal(res1.patchedFiles.length, 22);
     assert.equal(res1.alreadyPatchedFiles.length, 0);
     assert.equal(fs.existsSync(path.join(dir, WALLPAPER_BACKUP_DIR_NAME)), true);
     assert.equal(fs.existsSync(path.join(dir, '.bundle-cache', 'ch-wallpaper.json')), false);
@@ -499,29 +531,37 @@ test('patchWallpaperMachine dryRun, patch, idempotency, and byte-for-byte unpatc
     assert.match(patchedConstants, /OPENCODE_STUDIO_BINDING/);
     assert.match(patchedConstants, /'scan-steam',\n  'select-steam',\n  'sync-wallpaper-machine',/);
     assert.match(patchedConstants, /'authorize-steam',\n  'select-steam',\n  'sync-wallpaper-machine',/);
-    assert.match(fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8'), /ag-wp-vis/);
+    const patchedStream = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8');
+    assert.match(patchedStream, /ag-wp-vis/);
+    assert.match(patchedStream, /__wpDprW/);
     assert.match(fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8'), /contain:strict/);
+    assert.match(fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css-stages.js'), 'utf8'), /data-ag-prism-wallpaper-hole="partial"/);
     const patchedDom = fs.readFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), 'utf8');
     assert.match(patchedDom, /postWebPaused/);
     assert.match(patchedDom, /yieldWebDuringSwitch,/);
+    assert.match(patchedDom, /partialHole = g\.mode === 'partial'/);
+    const patchedClient = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-client.js'), 'utf8');
+    assert.match(patchedClient, /data-ag-prism-wallpaper-hole="partial"/);
     const patchedRt = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), 'utf8');
     assert.match(patchedRt, /webSoftPaused: false, webYieldTimer: null/);
     assert.match(patchedRt, /dom\.yieldWebDuringSwitch\?\.\(280\)/);
     assert.match(patchedRt, /dom\.applyCssVars\(\{ batch: true \}\)/);
     assert.match(patchedRt, /\['ag-prism-active-conv', onRouteChange\]/);
+    assert.match(patchedRt, /function computeBrowserHoleGeometry/);
+    assert.match(patchedRt, /getBrowserHoleGeometry, shouldPauseDynamic/);
 
     // 3. Second run is 100% idempotent
     const res2 = patchWallpaperMachine({ prismDir: dir });
     assert.equal(res2.ok, true);
     assert.equal(res2.patchedFiles.length, 0);
-    assert.equal(res2.alreadyPatchedFiles.length, 21);
+    assert.equal(res2.alreadyPatchedFiles.length, 22);
 
     // 4. Unpatch restores every single file byte-for-byte identical to original and removes addon/backup/caches
     fs.writeFileSync(path.join(dir, '.bundle-cache', 'ch-wallpaper.json'), '{"rebuilt":true}', 'utf8');
     fs.writeFileSync(path.join(dir, '.bundle-cache', 'ch-prismDock.json'), '{"rebuilt":true}', 'utf8');
     const un = unpatchWallpaperMachine({ prismDir: dir });
     assert.equal(un.ok, true);
-    assert.equal(un.restored.length, 21);
+    assert.equal(un.restored.length, 22);
     assert.equal(un.removed.length, WALLPAPER_ADDON_FILES.length);
     assert.equal(fs.existsSync(path.join(dir, WALLPAPER_BACKUP_DIR_NAME)), false);
     assert.equal(fs.existsSync(path.join(dir, '.bundle-cache', 'ch-wallpaper.json')), false);
@@ -546,7 +586,7 @@ test('patchWallpaperMachine works on unpatched upstream constants.mjs without Ch
   try {
     const res = patchWallpaperMachine({ prismDir: dir });
     assert.equal(res.ok, true);
-    assert.equal(res.patchedFiles.length, 21);
+    assert.equal(res.patchedFiles.length, 22);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -716,9 +756,11 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
     const v1_1Optics = fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8')
       .replace(';contain:strict', '');
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), v1_1Optics, 'utf8');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/optics-css-stages.js'), files['vendor/wallpaper/optics-css-stages.js'], 'utf8');
 
     const v1_1Dom = [
-      'function createDom(rt, doc, C) {',
+      'function createDom(ctx) {',
+      '    const { win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive: isHole, shouldPauseDynamic: isPaused } = ctx;',
       "  const skipProc = ((rt.mediaTag === 'VIDEO' || rt.mediaTag === 'IFRAME') && rt.renderMode !== 'fallback-builtin');",
       "  const isVL = rt.mediaTag === 'VIDEO' || rt.mediaTag === 'LIVE_SCENE' || rt.mediaTag === 'IFRAME', x = 1;",
       '  function applyLifecycle(paused) {',
@@ -772,10 +814,24 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
       '  function attachFx(bgCanvas) {',
       "      if (!bgCanvas || rt.mediaTag === 'IMG' || rt.mediaTag === 'VIDEO' || rt.mediaTag === 'IFRAME') { releaseFxCanvas(); return; }",
       '  }',
-      '  function syncHoleAvoidance(hole, prev) {',
-      '      if (hole) applyCssVars();',
-      "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();",
-      '  }',
+      '    function syncHoleAvoidance() {',
+      '      if (rt.destroyed) return false;',
+      '      const hole = isHole(), h = doc.documentElement;',
+      '      if (!rt.state.enabled) { h?.removeAttribute?.(C.WALLPAPER_HOLE_ATTR); syncWpLiveAttr(); return hole; }',
+      "      if (h) { setAD(h, C.WALLPAPER_HOLE_ATTR, hole ? '1' : null); if (hole && rt.peekActive) { rt.peekActive = false; h.removeAttribute?.(C.WALLPAPER_PEEK_ATTR); } }",
+      '      syncWpLiveAttr();',
+      '      if (rt.rootEl) {',
+      '        rt.rootEl.hidden = hole;',
+      "        if (hole) { rt.rootEl.setAttribute('data-hole-hidden', '1'); if (rt.rootEl.style) rt.rootEl.style.display = 'none'; }",
+      "        else { rt.rootEl.removeAttribute('data-hole-hidden'); if (rt.rootEl.style) rt.rootEl.style.display = ''; }",
+      '      }',
+      '      if (rt.splitCurtainEl) rt.splitCurtainEl.hidden = hole || !rt.splitActive;',
+      '      rt.homePlaque.syncVisibilityOnly(hole);',
+      '      const prev = rt.lastHoleState; rt.lastHoleState = hole;',
+      '      if (hole) { syncBrandPriorityVars(false, null); rt.livingStage.stopAmbilight(false); rt.procEngine?.pause?.(true); rt.stageBridge?.syncLifecycle?.(true); }',
+      '      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();',
+      '      return hole;',
+      '    }',
       '  return {',
       '    skipProc, isVL, applyLifecycle, clearVideoTimers, unmountMedia, unmountRoot, ensureRoot, attachFx,',
       '      syncProceduralState, ensureSplitCurtain, unmountSplitCurtain, setSplit, syncVideoPlayback,',
@@ -788,15 +844,28 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
       .replace('payload.allowScenePreviewFallback !== false', 'payload.allowScenePreviewFallback === true');
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), v1_1Selection, 'utf8');
 
+    const v1_1Client = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-client.js'), 'utf8')
+      .replace(/  const BASE_CSS = \[[\s\S]*?  \]\.join\(''\);/, files['vendor/wallpaper/wallpaper-client.js'].match(/  const BASE_CSS = \[[\s\S]*?  \]\.join\(''\);/)[0]);
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-client.js'), v1_1Client, 'utf8');
+
     const v1_1Rt = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), 'utf8')
+      .replace(/\n  function computeBrowserHoleGeometry\([\s\S]*?\n  \}/, '')
+      .replace(
+        "    const getBrowserHoleGeometry = () => computeBrowserHoleGeometry(doc, win);\n    const isBrowserHoleActive = () => getBrowserHoleGeometry().mode === 'full';",
+        "    const isBrowserHoleActive = () => { const b = doc.body; return !!(b?.getAttribute && (b.getAttribute('data-has-browser-hole') === 'true' || b.getAttribute('data-has-drawer-browser-hole') === 'true')); };"
+      )
+      .replace(" if (doc.body?.getAttribute?.('data-has-browser-hole') === 'true') rt.dom.syncHoleAvoidance();", '')
+      .replace(', getBrowserHoleGeometry,', ',')
+      .replace(" if (doc.body?.getAttribute?.('data-has-browser-hole') === 'true') dom.syncHoleAvoidance();", '')
+      .replace(', computeBrowserHoleGeometry }', ' }')
       .replace(', webSoftPaused: false, webYieldTimer: null,', ',')
       .replace(
         'const onRouteChange = () => { if (alive()) { dom.yieldWebDuringSwitch?.(280); scheduleLayoutRefresh(90, true); } };',
         'const onRouteChange = () => { if (alive()) scheduleLayoutRefresh(60); };'
       )
       .replace(
-        'dom.applyCssVars({ batch: true })',
-        'dom.applyCssVars()'
+        'if (rt.lastLayoutChanged) dom.applyCssVars({ batch: true }); else livingStage.syncMicaLoop?.();',
+        'if (rt.lastLayoutChanged) dom.applyCssVars(); else livingStage.syncMicaLoop?.();'
       )
       .replace(", ['ag-prism-active-conv', onRouteChange]", '');
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), v1_1Rt, 'utf8');
@@ -805,21 +874,23 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
       .replace(/\n    if \(\n      \(act === 'select-steam'[\s\S]*?return res;\n    \}/, '');
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), v1_1Service, 'utf8');
 
-    // Run patcher: upgrades ONLY those 7 files cleanly without duplicating code or clobbering backup
+    // Run patcher: upgrades ONLY those 9 files cleanly without duplicating code or clobbering backup
     const up = patchWallpaperMachine({ prismDir: dir });
     assert.equal(up.ok, true);
     assert.deepEqual(up.patchedFiles.map((p) => p.file).sort(), [
       'vendor/wallpaper/media-security.mjs',
       'vendor/wallpaper/media-stream.mjs',
+      'vendor/wallpaper/optics-css-stages.js',
       'vendor/wallpaper/optics-css.js',
       'vendor/wallpaper/runtime-dom.js',
       'vendor/wallpaper/steam-selection.mjs',
+      'vendor/wallpaper/wallpaper-client.js',
       'vendor/wallpaper/wallpaper-runtime.js',
       'vendor/wallpaper/wallpaper-service.mjs',
     ]);
-    assert.equal(up.alreadyPatchedFiles.length, 14);
+    assert.equal(up.alreadyPatchedFiles.length, 13);
 
-    // Ensure no duplicate functions and all 4 new fixes are present
+    // Ensure no duplicate functions and all fixes are present
     const secAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), 'utf8');
     assert.equal(secAfter.match(/export function validateWebWallpaperAssetPath/g)?.length, 1);
     assert.ok(secAfter.includes("const rawParts = relNorm.split('/');"));
@@ -828,13 +899,16 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
     assert.ok(msAfter.includes('ag-wp-vis'));
     assert.ok(msAfter.includes('wasm-unsafe-eval'));
     assert.ok(msAfter.includes('crossOrigin'));
+    assert.ok(msAfter.includes('__wpDprW'));
     assert.ok(msAfter.includes('if (decodedSegs.length === 0) return deny(403'));
     const cssAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css.js'), 'utf8');
     assert.equal(cssAfter.match(/iframe\.ag-prism-wp-media/g)?.length, 1);
     assert.ok(cssAfter.includes('contain:strict'));
+    const stagesAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/optics-css-stages.js'), 'utf8');
+    assert.ok(stagesAfter.includes('data-ag-prism-wallpaper-hole="partial"'));
     const domAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), 'utf8');
     assert.ok(domAfter.includes("rt.mediaTag === 'IFRAME' && doc.hidden === true && isPaused()"));
-    assert.ok(domAfter.includes('if (prev === true) syncVideoPlayback();'));
+    assert.ok(domAfter.includes("partialHole = g.mode === 'partial'"));
     const selAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), 'utf8');
     assert.ok(selAfter.includes('payload.allowScenePreviewFallback !== false'));
     const svcAfter = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-service.mjs'), 'utf8');
@@ -843,7 +917,7 @@ test('patchWallpaperMachine upgrades v1.1 Scheme 2 install in place without over
     // Idempotent on re-run
     const idem = patchWallpaperMachine({ prismDir: dir });
     assert.equal(idem.patchedFiles.length, 0);
-    assert.equal(idem.alreadyPatchedFiles.length, 21);
+    assert.equal(idem.alreadyPatchedFiles.length, 22);
 
     // Unpatch restores all 21 original upstream files byte-for-byte
     unpatchWallpaperMachine({ prismDir: dir });
@@ -900,7 +974,7 @@ test('patchWallpaperMachine upgrades v1.2 Scheme 2 install in place without over
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-security.mjs'), v1_2Sec, 'utf8');
 
     const v1_2Stream = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8')
-      .replace(/\n    'try\{var NI=window\.Image[\s\S]*?catch\(_s\)\{\}' \+/, '')
+      .replace(/\n    'try\{var NI=window\.Image[\s\S]*?catch\(_r\)\{\}' \+/, '')
       .replace("'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src http://127.0.0.1:${port} 'unsafe-inline' blob:;", "'unsafe-eval' blob:; style-src http://127.0.0.1:${port} 'unsafe-inline';")
       .replace(
         [
@@ -972,15 +1046,29 @@ test('patchWallpaperMachine upgrades v1.2 Scheme 2 install in place without over
         ].join('\n')
       )
       .replace(
-        [
-          '      else {',
-          '        if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();',
-          '        if (prev === true) syncVideoPlayback();',
-          '      }',
-        ].join('\n'),
-        "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();"
+        /    const \{ win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive: isHole, getBrowserHoleGeometry, shouldPauseDynamic: isPaused \} = ctx;\n    const getHoleGeom = [^\n]+/,
+        '    const { win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive: isHole, shouldPauseDynamic: isPaused } = ctx;'
+      )
+      .replace(
+        /    function syncHoleAvoidance\(\) \{[\s\S]*?return fullHole;\n    \}/,
+        files['vendor/wallpaper/runtime-dom.js'].match(/    function syncHoleAvoidance\(\) \{[\s\S]*?return hole;\n    \}/)[0]
       );
     fs.writeFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), v1_2Dom, 'utf8');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/optics-css-stages.js'), files['vendor/wallpaper/optics-css-stages.js'], 'utf8');
+    const v1_2Client = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-client.js'), 'utf8')
+      .replace(/  const BASE_CSS = \[[\s\S]*?  \]\.join\(''\);/, files['vendor/wallpaper/wallpaper-client.js'].match(/  const BASE_CSS = \[[\s\S]*?  \]\.join\(''\);/)[0]);
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-client.js'), v1_2Client, 'utf8');
+    const v1_2Rt = fs.readFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), 'utf8')
+      .replace(/\n  function computeBrowserHoleGeometry\([\s\S]*?\n  \}/, '')
+      .replace(
+        "    const getBrowserHoleGeometry = () => computeBrowserHoleGeometry(doc, win);\n    const isBrowserHoleActive = () => getBrowserHoleGeometry().mode === 'full';",
+        "    const isBrowserHoleActive = () => { const b = doc.body; return !!(b?.getAttribute && (b.getAttribute('data-has-browser-hole') === 'true' || b.getAttribute('data-has-drawer-browser-hole') === 'true')); };"
+      )
+      .replace(" if (doc.body?.getAttribute?.('data-has-browser-hole') === 'true') rt.dom.syncHoleAvoidance();", '')
+      .replace(', getBrowserHoleGeometry,', ',')
+      .replace(" if (doc.body?.getAttribute?.('data-has-browser-hole') === 'true') dom.syncHoleAvoidance();", '')
+      .replace(', computeBrowserHoleGeometry }', ' }');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), v1_2Rt, 'utf8');
 
     const v1_2Sel = fs.readFileSync(path.join(dir, 'vendor/wallpaper/steam-selection.mjs'), 'utf8')
       .replace('payload.allowScenePreviewFallback !== false', 'payload.allowScenePreviewFallback === true');
@@ -995,15 +1083,57 @@ test('patchWallpaperMachine upgrades v1.2 Scheme 2 install in place without over
     assert.deepEqual(up.patchedFiles.map((p) => p.file).sort(), [
       'vendor/wallpaper/media-security.mjs',
       'vendor/wallpaper/media-stream.mjs',
+      'vendor/wallpaper/optics-css-stages.js',
       'vendor/wallpaper/runtime-dom.js',
       'vendor/wallpaper/steam-selection.mjs',
+      'vendor/wallpaper/wallpaper-client.js',
+      'vendor/wallpaper/wallpaper-runtime.js',
       'vendor/wallpaper/wallpaper-service.mjs',
     ]);
-    assert.equal(up.alreadyPatchedFiles.length, 16);
+    assert.equal(up.alreadyPatchedFiles.length, 14);
 
     const idem = patchWallpaperMachine({ prismDir: dir });
     assert.equal(idem.patchedFiles.length, 0);
-    assert.equal(idem.alreadyPatchedFiles.length, 21);
+    assert.equal(idem.alreadyPatchedFiles.length, 22);
+
+    // Also verify v1.3 -> current in-place upgrade (only the 5 newly changed files upgrade)
+    const v1_3Stream = fs.readFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), 'utf8')
+      .replace(/\n    'try\{var wpDpr=[\s\S]*?catch\(_r\)\{\}' \+/, '');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/media-stream.mjs'), v1_3Stream, 'utf8');
+    const v1_3Dom = fs.readFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), 'utf8')
+      .replace(
+        /    const \{ win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive: isHole, getBrowserHoleGeometry, shouldPauseDynamic: isPaused \} = ctx;\n    const getHoleGeom = [^\n]+/,
+        '    const { win, doc, bridge, rt, notify, getProceduralMod, isBrowserHoleActive: isHole, shouldPauseDynamic: isPaused } = ctx;'
+      )
+      .replace(
+        /    function syncHoleAvoidance\(\) \{[\s\S]*?return fullHole;\n    \}/,
+        files['vendor/wallpaper/runtime-dom.js']
+          .match(/    function syncHoleAvoidance\(\) \{[\s\S]*?return hole;\n    \}/)[0]
+          .replace(
+            "      else if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();",
+            [
+              '      else {',
+              '        if (rt.state.enabled && (prev === true || (!rt.brandApplied && rt.curator.getActiveSlot()?.advanced?.brandResonance !== false))) applyCssVars();',
+              '        if (prev === true) syncVideoPlayback();',
+              '      }',
+            ].join('\n')
+          )
+      );
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/runtime-dom.js'), v1_3Dom, 'utf8');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/optics-css-stages.js'), files['vendor/wallpaper/optics-css-stages.js'], 'utf8');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-client.js'), v1_2Client, 'utf8');
+    fs.writeFileSync(path.join(dir, 'vendor/wallpaper/wallpaper-runtime.js'), v1_2Rt, 'utf8');
+
+    const up13 = patchWallpaperMachine({ prismDir: dir });
+    assert.equal(up13.ok, true);
+    assert.deepEqual(up13.patchedFiles.map((p) => p.file).sort(), [
+      'vendor/wallpaper/media-stream.mjs',
+      'vendor/wallpaper/optics-css-stages.js',
+      'vendor/wallpaper/runtime-dom.js',
+      'vendor/wallpaper/wallpaper-client.js',
+      'vendor/wallpaper/wallpaper-runtime.js',
+    ]);
+    assert.equal(up13.alreadyPatchedFiles.length, 17);
 
     unpatchWallpaperMachine({ prismDir: dir });
     for (const spec of WALLPAPER_HOOK_SPECS) {

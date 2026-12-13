@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { createRequire } from 'node:module';
 
 import {
   ALLOWED_WEB_ASSET_MIME,
@@ -719,4 +720,159 @@ test('7. manual select-steam / select-recent / pick-media / clear-media disables
   const followerSel = await svc.handleRpc('select-steam', { workshopId: '200002', _fromWmFollower: true });
   assert.equal(followerSel.ok, true);
   assert.equal(svc.getConfigSync().steam.followWallpaperMachine, true);
+});
+
+test('8. buildWebEntryShimHtml Retina 2x auto-DPR shim scales 1x WebGL canvases without double-scaling DPR-aware canvases', () => {
+  const html = buildWebEntryShimHtml('<!doctype html><html><head></head><body></body></html>', {});
+  const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(m && m[1], 'expected injected shim script');
+
+  function runInDprEnv(dpr) {
+    class FakeCanvas {
+      constructor(cw, ch) {
+        this.clientWidth = cw;
+        this.clientHeight = ch;
+        this._backingW = 300;
+        this._backingH = 150;
+      }
+      get width() { return this._backingW; }
+      set width(v) { this._backingW = Number(v); }
+      get height() { return this._backingH; }
+      set height(v) { this._backingH = Number(v); }
+    }
+    const gl1Calls = { viewport: [], scissor: [] };
+    const gl2Calls = { viewport: [], scissor: [] };
+    class FakeWebGL1 {
+      constructor(canvas) { this.canvas = canvas; }
+      viewport(x, y, w, h) { gl1Calls.viewport.push([x, y, w, h]); }
+      scissor(x, y, w, h) { gl1Calls.scissor.push([x, y, w, h]); }
+    }
+    class FakeWebGL2 {
+      constructor(canvas) { this.canvas = canvas; }
+      viewport(x, y, w, h) { gl2Calls.viewport.push([x, y, w, h]); }
+      scissor(x, y, w, h) { gl2Calls.scissor.push([x, y, w, h]); }
+    }
+    class FakeDocument {
+      constructor() { this.readyState = 'complete'; }
+      createElement(tag) { return { tagName: String(tag).toUpperCase(), crossOrigin: null }; }
+      querySelectorAll() { return []; }
+      addEventListener() {}
+    }
+    const sandbox = {
+      devicePixelRatio: dpr,
+      Document: FakeDocument,
+      document: new FakeDocument(),
+      HTMLCanvasElement: FakeCanvas,
+      WebGLRenderingContext: FakeWebGL1,
+      WebGL2RenderingContext: FakeWebGL2,
+      addEventListener() {},
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+    };
+    sandbox.window = sandbox;
+    vm.runInNewContext(m[1], sandbox);
+    return { FakeCanvas, FakeWebGL1, FakeWebGL2, gl1Calls, gl2Calls };
+  }
+
+  // 1) Retina 2x + 1x wallpaper (canvas.width = canvas.clientWidth)
+  const env2x = runInDprEnv(2);
+  const c1x = new env2x.FakeCanvas(1440, 900);
+  c1x.width = c1x.clientWidth;
+  c1x.height = c1x.clientHeight;
+  assert.equal(c1x._backingW, 2880);
+  assert.equal(c1x._backingH, 1800);
+  assert.equal(c1x.width, 1440);
+  assert.equal(c1x.height, 900);
+  const gl1 = new env2x.FakeWebGL1(c1x);
+  gl1.viewport(0, 0, 1440, 900);
+  gl1.scissor(10, 20, 1440, 900);
+  assert.deepEqual(env2x.gl1Calls.viewport.at(-1), [0, 0, 2880, 1800]);
+  assert.deepEqual(env2x.gl1Calls.scissor.at(-1), [20, 40, 2880, 1800]);
+  const gl2 = new env2x.FakeWebGL2(c1x);
+  gl2.viewport(0, 0, 1440, 900);
+  assert.deepEqual(env2x.gl2Calls.viewport.at(-1), [0, 0, 2880, 1800]);
+
+  // 2) Retina 2x + DPR-aware wallpaper (e.g. Spine Player 4.1 sets clientWidth * 2): zero double-scaling
+  const c2x = new env2x.FakeCanvas(1440, 900);
+  c2x.width = c2x.clientWidth * 2;
+  c2x.height = c2x.clientHeight * 2;
+  assert.equal(c2x._backingW, 2880);
+  assert.equal(c2x._backingH, 1800);
+  assert.equal(c2x.width, 2880);
+  assert.equal(c2x.height, 1800);
+  const glAware = new env2x.FakeWebGL1(c2x);
+  glAware.viewport(0, 0, 2880, 1800);
+  assert.deepEqual(env2x.gl1Calls.viewport.at(-1), [0, 0, 2880, 1800]);
+
+  // 3) Standard 1x display: shim stays dormant
+  const env1x = runInDprEnv(1);
+  const cStd = new env1x.FakeCanvas(1440, 900);
+  cStd.width = 1440;
+  cStd.height = 900;
+  assert.equal(cStd._backingW, 1440);
+  assert.equal(cStd._backingH, 900);
+  const glStd = new env1x.FakeWebGL1(cStd);
+  glStd.viewport(0, 0, 1440, 900);
+  assert.deepEqual(env1x.gl1Calls.viewport.at(-1), [0, 0, 1440, 900]);
+});
+
+test('9. Partial Browser-Hole geometry helper classifies split, drawer/full, and none accurately', () => {
+  const req = createRequire(import.meta.url);
+  const { computeBrowserHoleGeometry } = req('./wallpaper-runtime.js');
+  assert.equal(typeof computeBrowserHoleGeometry, 'function');
+
+  const makeDoc = (bodyAttrs, rects = {}) => ({
+    body: {
+      getAttribute: (k) => (Object.prototype.hasOwnProperty.call(bodyAttrs, k) ? bodyAttrs[k] : null),
+    },
+    querySelector: (sel) => {
+      const r = rects[sel];
+      return r ? { getBoundingClientRect: () => r } : null;
+    },
+  });
+
+  // 1) No hole
+  assert.deepEqual(
+    computeBrowserHoleGeometry(makeDoc({}), { innerWidth: 1440 }),
+    { mode: 'none', clipRight: 0 }
+  );
+
+  // 2) Right-side split browser pane -> partial clip
+  assert.deepEqual(
+    computeBrowserHoleGeometry(
+      makeDoc({ 'data-has-browser-hole': 'true' }, { '[data-testid="aux-pane-split"] > div:last-child': { left: 840.2, width: 599.8 } }),
+      { innerWidth: 1440 }
+    ),
+    { mode: 'partial', clipRight: Math.ceil(1440 - 840.2) + 2 }
+  );
+
+  // 2b) Fallback selector div.browser-hole-ancestor
+  assert.deepEqual(
+    computeBrowserHoleGeometry(
+      makeDoc({ 'data-has-browser-hole': 'true' }, { 'div.browser-hole-ancestor': { left: 720, width: 720 } }),
+      { innerWidth: 1440 }
+    ),
+    { mode: 'partial', clipRight: 722 }
+  );
+
+  // 3) Drawer hole -> full hide even if split pane rect exists
+  assert.deepEqual(
+    computeBrowserHoleGeometry(
+      makeDoc(
+        { 'data-has-browser-hole': 'true', 'data-has-drawer-browser-hole': 'true' },
+        { '[data-testid="aux-pane-split"] > div:last-child': { left: 840, width: 600 } }
+      ),
+      { innerWidth: 1440 }
+    ),
+    { mode: 'full', clipRight: 0 }
+  );
+
+  // 4) Full-screen browser (left < 180) -> full hide
+  assert.deepEqual(
+    computeBrowserHoleGeometry(
+      makeDoc({ 'data-has-browser-hole': 'true' }, { '[data-testid="aux-pane-split"] > div:last-child': { left: 120, width: 1320 } }),
+      { innerWidth: 1440 }
+    ),
+    { mode: 'full', clipRight: 0 }
+  );
 });
