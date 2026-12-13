@@ -190,14 +190,14 @@ test('idle timeout keeps active stdout workers alive past idleTimeoutMs and term
 
   const dir = makeTmpDir();
   try {
-    // 1. Active periodic stdout chunks exceed idleTimeoutMs (180ms) and still succeed
-    const activeScript = 'let n = 0; const t = setInterval(() => { console.log("tick-" + (++n)); if (n >= 6) { clearInterval(t); process.exit(0); } }, 50);';
+    // 1. Active periodic stdout chunks exceed idleTimeoutMs (350ms) and still succeed
+    const activeScript = 'let n = 0; const t = setInterval(() => { console.log("tick-" + (++n)); if (n >= 8) { clearInterval(t); process.exit(0); } }, 60);';
     const activeRes = await runBatch(
       { jobs: [{ name: 'active-job', cwd: dir }] },
       {
         stateDir: dir,
         logDir: path.join(dir, 'logs-active'),
-        idleTimeoutMs: 180,
+        idleTimeoutMs: 350,
         maxWallMs: 5000,
         registerSignals: false,
         runner: (ctx) =>
@@ -212,7 +212,7 @@ test('idle timeout keeps active stdout workers alive past idleTimeoutMs and term
     assert.equal(activeRes.results[0].status, 'ok');
     assert.equal(activeRes.results[0].code, 0);
     assert.equal(activeRes.results[0].error, '');
-    assert.ok(activeRes.results[0].durationMs >= 220, `expected durationMs >= 220, got ${activeRes.results[0].durationMs}`);
+    assert.ok(activeRes.results[0].durationMs >= 380, `expected durationMs >= 380, got ${activeRes.results[0].durationMs}`);
 
     // 2. Silent stall exceeding idleTimeoutMs terminates with error: 'idle_timeout'
     let stallOutcome = null;
